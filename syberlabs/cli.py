@@ -38,13 +38,44 @@ from syberlabs import certificate
 from syberlabs import critic
 from syberlabs import githits
 from syberlabs import metrics
+from syberlabs import query_guard
 from syberlabs.build import ACT_CLASSES, Kit, hint
 from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
 from syberlabs.factory import cli as factory_cli
+from syberlabs.factory.harness import scrub
 from syberlabs.gitspace import Repo
-from syberlabs.providers import CommandProvider, PatchProvider, RepairProvider, split_command
+from syberlabs.providers import FAILURE_DETAIL_CHARS, CommandProvider, PatchProvider, RepairProvider, one_line, split_command
+
+WITHHELD_RULES = ("secret", "url_credentials")  # the query guard's rules that withhold a failure's words whole
+
+
+def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
+    """Why a search ended in error, as one printable line of at most ``limit`` characters that a person may be shown.
+
+    ``text`` is untrusted: the head of another program's stderr, a result subtype, an exception's message
+    (``Thread._search_failures``). In order:
+
+    1. It is given one line's shape (``providers.one_line``: the first ``4 * limit`` characters, no terminal escape
+       or other non-printable character, single spaces).
+    2. Credential shapes are removed with the repository's scrubber, ``syberlabs.factory.harness.scrub`` (the shared
+       ``_patterns.SECRET`` shapes, bearer tokens, private keys, the value of a ``KEY=value`` whose key names a
+       credential), on the whole line and then on each word, as ``scrub_argv`` does for each argument.
+    3. The query guard judges what is left as it judges an outbound lookup (``query_guard.judge``, as typed and
+       folded). A line it still calls ``secret`` or ``url_credentials`` (a URL with a user or password before the
+       host, which the scrubber does not rewrite) is withheld whole: the answer is then the rule's own words.
+    4. The cut to ``limit`` comes last, so it never splits a credential.
+
+    No credential pattern is defined here. What neither the scrubber nor the guard recognizes is not removed: a key of
+    no known shape after a header name such as ``x-api-key:``, a path, an email address.
+    """
+    line = " ".join(scrub(word) for word in scrub(one_line(text, 4 * limit)).split())
+    for form in (line, query_guard.fold(line)):
+        rule = query_guard.judge(form)  # the first rule broken, in the order of RULES: these two come first
+        if rule in WITHHELD_RULES:
+            return "detail withheld: " + query_guard.WHY[rule]
+    return line if len(line) <= limit else line[:limit - 3] + "..."
 
 
 def _kit(args) -> Kit:
@@ -660,7 +691,17 @@ def _run(kit: Kit, args) -> int:
         for candidate in found:
             scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(candidate.scope_violations + candidate.limit_violations)
             print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
+        # A search that ended in error: the code as before, then why, on the same line (one line, scrubbed and
+        # bounded: failure_words). The line without the words is a prefix of the line with them. The words are for
+        # a reader and decide nothing: if they cannot be made, the line is the old one and the exit status the same.
+        words = ""
+        if search["error"]:
+            try:
+                words = failure_words(thread._search_failures.get(search["id"]))
+            except Exception:
+                words = ""
         print(f"search {search['id']} {search['stopped']}" + (f" ({search['error']})" if search["error"] else "")
+              + (f": {words}" if words else "")
               + (f"; provider recommends {', '.join(search['recommended'])} (a signal, not a verdict)" if search["recommended"] else ""))
         if found:
             print(f"next: syberlabs check {found[-1].id}")

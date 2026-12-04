@@ -149,7 +149,7 @@ from syberlabs.checks import _stop
 from syberlabs.errors import Rejected
 from syberlabs.gitspace import MAX_FILE_BYTES, Repo
 from syberlabs.providers import (RepairProvider, USAGE_FIELDS, current_meter, feed_stdin, model_usage, refuse, split_command,
-                                 tool_usage)
+                                 stderr_head, tool_usage)
 from syberlabs.query_guard import query_text
 from syberlabs.search import SearchSpace
 
@@ -648,7 +648,7 @@ def run_stream(argv: Sequence[str], prompt: str, *, cwd: Path, env: dict, timeou
             time.sleep(0.05)
         reader.join(30)
         err.seek(0)
-        stderr = err.read(400).decode(errors="replace")
+        stderr = stderr_head(err)
     return proc.returncode, lines, stderr
 
 
@@ -957,7 +957,13 @@ class ClaudeCodeProvider(RepairProvider):
                     records = githits_client.read_records(records_dir, record_key)
                 subtype = (transcript.result or {}).get("subtype")
                 if failure is None and (transcript.result is None or (code != 0 and subtype != "error_max_turns")):
-                    failure = Rejected("provider_failed", f"exit {code}: " + (_short(subtype) or stderr[:300]))
+                    # What the host saw (the exit code; the result's subtype, or that there was no result), then
+                    # what Claude Code wrote to stderr. Neither replaces the other: a result with a subtype used to
+                    # drop the stderr that said why. Untrusted text, uncut here: it is scrubbed, and only then
+                    # cut, where a person is shown it (``syberlabs.cli.failure_words``).
+                    seen = _short(subtype) or ("no result event" if transcript.result is None else None)
+                    failure = Rejected("provider_failed",
+                                       f"exit {code}: " + "; ".join(part for part in (seen, stderr.strip()) if part))
                 if failure is None:
                     changes, skipped = read_changes(tree, commit)
         finally:

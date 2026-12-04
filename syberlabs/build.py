@@ -40,7 +40,7 @@ from syberlabs.gitspace import CANDIDATE_REFS, MAX_FILE_BYTES, GitError, Repo
 from syberlabs.journal import Journal
 from syberlabs import retention
 from syberlabs.canonical import canonical
-from syberlabs.providers import PatchProvider, metered, model_usage
+from syberlabs.providers import PatchProvider, metered, model_usage, one_line
 from syberlabs.retrieval import Excerpt, context_digest, select
 from syberlabs.search import REFUSAL_REASONS, Budget, Candidate, CheckResult, Evaluation, MergeResult, SearchProvider
 from syberlabs.session import NoWrite, Session
@@ -95,6 +95,16 @@ def _refused(code: str, detail: str, repo, parent: str, commit: str) -> Rejected
     _, size, sha = repo.diff(parent, commit, max_bytes=0)
     exc.diff = {"digest": sha, "bytes": size}
     return exc
+
+
+def _failure_text(exc: BaseException) -> str:
+    """What the exception that ended a search said: a ``Rejected``'s detail, or another exception's type and
+    message, as one bounded printable line (``providers.one_line``). Untrusted and not scrubbed. Words for a reader
+    only: they never change how a search ends, so anything that goes wrong in making them leaves none."""
+    try:
+        return one_line(exc.detail if isinstance(exc, Rejected) else f"{type(exc).__name__}: {exc}")
+    except Exception:
+        return ""
 
 
 # The runner re-runs a check whose evidence would have less than this many seconds of life left
@@ -884,6 +894,11 @@ class Thread:
                            "run start again with the same objective to complete it, or forget it")
         self.base = base["value"]["commit"]
         self.target_ref, self._create = kit._target(case_id)
+        # Search id -> what the exception that ended that search in error said (``_failure_text``). Private, because
+        # it is untrusted and NOT scrubbed: it may hold a credential a failing program echoed. A person is shown it
+        # only through ``syberlabs.cli.failure_words``, and it is never journaled: it lives on this object only
+        # (``search_finished.error`` is a code and that record's shape is frozen).
+        self._search_failures: dict[str, str] = {}
 
     # Views over the history
 
@@ -983,7 +998,7 @@ class Thread:
             "base": self.base, "context_digest": context_digest(excerpts)}, HOST)
         prior = spend_total(self._events())["dollars"] if priced(self.config) else 0.0
         space = GitSearchSpace(self, provider, budget, excerpts, seed, prior_dollars=prior, search_id=search_id)
-        started, stopped, error, recommended = time.monotonic(), "completed", None, []
+        started, stopped, error, recommended, said = time.monotonic(), "completed", None, [], ""
         try:
             with metered(space):
                 chosen = provider.search(space)
@@ -995,9 +1010,13 @@ class Thread:
             raise
         except Rejected as exc:
             stopped, error = "error", exc.code if _NAME.match(exc.code) else "provider_error"
-        except Exception:
+            said = _failure_text(exc)
+        except Exception as exc:
             stopped, error = "error", "provider_error"
+            said = _failure_text(exc)
         self._finish(search_id, stopped, space, recommended, started, error)
+        if said:
+            self._search_failures[search_id] = said  # after the record: the journal holds the code, never this text
         return [Candidate.from_view(self._view(c)) for c in space.submitted]
 
     def _finish(self, search_id, stopped, space, recommended, started, error) -> None:

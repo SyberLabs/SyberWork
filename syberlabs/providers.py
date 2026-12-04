@@ -33,6 +33,7 @@ import contextvars
 import json
 import os
 import random
+import re
 import shlex
 import subprocess
 import tempfile
@@ -226,6 +227,47 @@ def feed_stdin(proc: subprocess.Popen, data: bytes) -> threading.Thread:
     return thread
 
 
+FAILURE_DETAIL_CHARS = 300  # the cut a provider failure's detail has always had
+STDERR_HEAD_BYTES = 400     # how much of a failed command's stderr the host reads
+# A terminal escape sequence: CSI (ESC [ ... final byte), OSC (ESC ] ... BEL or ESC \), or a shorter escape.
+_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]")
+
+
+def _whole_words(cut: str) -> str:
+    """``cut``, a text that was cut at a limit, without the word the cut landed in. A cut can split a credential into
+    a piece no pattern recognizes (a key shorter than its shape, a URL's user and password with the ``@`` gone), so
+    that piece is not kept."""
+    if not cut or cut[-1].isspace():
+        return cut
+    return cut[:len(cut) - len(cut.split()[-1])]
+
+
+def stderr_head(stream, limit: int = STDERR_HEAD_BYTES) -> str:
+    """The first ``limit`` bytes of a failed command's stderr as text, read from ``stream`` where it stands. When the
+    stream holds more, the word the cut landed in is dropped (``_whole_words``). Untrusted text, not scrubbed."""
+    raw = stream.read(limit + 1)
+    text = raw[:limit].decode(errors="replace")
+    return text if len(raw) <= limit else _whole_words(text)
+
+
+def one_line(text, limit: int = 4 * FAILURE_DETAIL_CHARS) -> str:
+    """Untrusted failure text (the head of another program's stderr, a result subtype, an exception's message) as one
+    printable line. Only the first ``limit`` characters are read, without the word that cut lands in
+    (``_whole_words``); terminal escape sequences and every other non-printable character are removed; each run of
+    whitespace, line ends included, becomes one space. A key that colour codes were printed around is whole again.
+
+    This gives the text a shape and nothing more. **It is not scrubbed: a credential in the text is still in the
+    line.** The scrubber and the query guard belong to components this one may not import
+    (``docs/architecture.declared.json``), so the line is scrubbed where it is shown: ``syberlabs.cli.failure_words``.
+    """
+    if not isinstance(text, str):
+        return ""
+    if len(text) > limit:
+        text = _whole_words(text[:limit])
+    plain = "".join(ch if ch.isprintable() else " " if ch.isspace() else "" for ch in _ESCAPE.sub("", text))
+    return " ".join(plain.split())
+
+
 def run_json(argv: Sequence[str], payload: dict, *, timeout: int, cwd: str | Path | None = None):
     """Run a command with ``payload`` as JSON on stdin; return its stdout parsed as JSON.
 
@@ -257,7 +299,7 @@ def run_json(argv: Sequence[str], payload: dict, *, timeout: int, cwd: str | Pat
         writer.join(5)
         if proc.returncode != 0:
             err.seek(0)
-            raise Rejected("provider_failed", f"exit {proc.returncode}: {err.read(400).decode(errors='replace')}")
+            raise Rejected("provider_failed", f"exit {proc.returncode}: {stderr_head(err)}")
         out.seek(0)
         data = out.read(MAX_RESPONSE_BYTES + 1)
     if len(data) > MAX_RESPONSE_BYTES:
