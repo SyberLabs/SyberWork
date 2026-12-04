@@ -40,7 +40,7 @@ from syberlabs.gitspace import CANDIDATE_REFS, MAX_FILE_BYTES, GitError, Repo
 from syberlabs.journal import Journal
 from syberlabs import retention
 from syberlabs.canonical import canonical
-from syberlabs.providers import PatchProvider, metered, model_usage, one_line
+from syberlabs.providers import PatchProvider, failure_words, metered, model_usage
 from syberlabs.retrieval import Excerpt, context_digest, select
 from syberlabs.search import REFUSAL_REASONS, Budget, Candidate, CheckResult, Evaluation, MergeResult, SearchProvider
 from syberlabs.session import NoWrite, Session
@@ -97,14 +97,13 @@ def _refused(code: str, detail: str, repo, parent: str, commit: str) -> Rejected
     return exc
 
 
-def _failure_text(exc: BaseException) -> str:
-    """What the exception that ended a search said: a ``Rejected``'s detail, or another exception's type and
-    message, as one printable line (``providers.one_line``: read once, normalised, marked ``providers.UNREAD`` if it was
-    longer than what is read; a provider's detail that was already read that way comes through unchanged). Untrusted
-    and not scrubbed. Words for a reader only: they never change how a search ends, so anything that goes wrong in
-    making them leaves none."""
+def _failure_words(exc: BaseException) -> str:
+    """Why the exception that ended a search did, as numbers and fixed words (``providers.failure_words``). What the
+    exception said (a ``Rejected``'s detail, or another exception's type and message) is untrusted and may hold a
+    credential a failing program echoed: it goes in here and none of it comes out. Words for a reader only: they
+    never change how a search ends, so anything that goes wrong in making them leaves none."""
     try:
-        return one_line(exc.detail if isinstance(exc, Rejected) else f"{type(exc).__name__}: {exc}")
+        return failure_words(exc.detail if isinstance(exc, Rejected) else f"{type(exc).__name__}: {exc}")
     except Exception:
         return ""
 
@@ -896,10 +895,10 @@ class Thread:
                            "run start again with the same objective to complete it, or forget it")
         self.base = base["value"]["commit"]
         self.target_ref, self._create = kit._target(case_id)
-        # Search id -> what the exception that ended that search in error said (``_failure_text``). Untrusted and NOT
-        # scrubbed: it may hold a credential a failing program echoed. Read through ``search_failure``; the CLI
-        # prints none of it (``syberlabs.cli.failure_words``). Never journaled: it lives on this object only
-        # (``search_finished.error`` is a code and that record's shape is frozen).
+        # Search id -> why that search ended in error, as numbers and fixed words (``_failure_words``). None of what
+        # the exception said is kept, here or anywhere on this object. Read through ``search_failure``. Never
+        # journaled: it lives on this object only (``search_finished.error`` is a code and that record's shape is
+        # frozen).
         self._search_failures: dict[str, str] = {}
 
     # Views over the history
@@ -931,17 +930,17 @@ class Thread:
         return self._latest(UNATTENDED) is not None
 
     def search_failure(self, search_id: str) -> str:
-        """What the exception that ended search ``search_id`` in error said, as one bounded printable line
-        (``providers.one_line``), or ``""``: for a search that did not end in error, for one whose exception said
-        nothing, and for a search this object did not run.
+        """Why search ``search_id`` ended in error, as one line of numbers and fixed words
+        (``providers.failure_words``): the exit code, a subtype the SDK defines, an API status, which words of two
+        fixed lists the failure's text mentions, and how many characters that text had. ``""`` for a search that did
+        not end in error, for one whose exception said nothing, and for a search this object did not run.
 
-        Read-only, and in memory only: the text is kept on the ``Thread`` object whose ``propose`` ran the search, for
+        The line holds nothing the failing program wrote: what the exception said is reduced to it where the search
+        ends, and is not kept. ``syberlabs propose`` prints the line as it is.
+
+        Read-only, and in memory only: the line is kept on the ``Thread`` object whose ``propose`` ran the search, for
         as long as that object lives. It is never journaled (the journal holds the code, ``search_finished.error``),
         so the same thread opened again has none. Nothing reads it to decide anything.
-
-        **Untrusted and not scrubbed.** It is another program's stderr, a result event's error text or an exception's
-        message, and may hold a credential that program echoed. Do not print, log or store it as it is. The CLI
-        prints none of it: ``syberlabs.cli.failure_words`` makes numbers and fixed words of it.
         """
         text = self._search_failures.get(search_id) if isinstance(search_id, str) else None
         return text if isinstance(text, str) else ""
@@ -1028,13 +1027,13 @@ class Thread:
             raise
         except Rejected as exc:
             stopped, error = "error", exc.code if _NAME.match(exc.code) else "provider_error"
-            said = _failure_text(exc)
+            said = _failure_words(exc)
         except Exception as exc:
             stopped, error = "error", "provider_error"
-            said = _failure_text(exc)
+            said = _failure_words(exc)
         self._finish(search_id, stopped, space, recommended, started, error)
         if said:
-            self._search_failures[search_id] = said  # after the record: the journal holds the code, never this text
+            self._search_failures[search_id] = said  # after the record: the journal holds the code, never these words
         return [Candidate.from_view(self._view(c)) for c in space.submitted]
 
     def _finish(self, search_id, stopped, space, recommended, started, error) -> None:

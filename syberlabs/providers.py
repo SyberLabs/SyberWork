@@ -228,19 +228,37 @@ def feed_stdin(proc: subprocess.Popen, data: bytes) -> threading.Thread:
 
 
 # Why a search failed, from a failing program to the person who reads a line about it. The failure's text is
-# untrusted and stays so: ``one_line`` and ``stderr_head`` read a bounded part of it and give it the shape of one
-# line, and that is what a refusal's detail and the Build Thread hold. **It is not scrubbed.** What a person is
-# shown of it on the ``propose`` line is numbers and fixed words only (``syberlabs.cli.failure_words``).
-FAILURE_DETAIL_CHARS = 300  # the most the ``propose`` line says about a failure
+# untrusted. ``one_line`` and ``stderr_head`` read a bounded part of it as one line; a refusal's detail carries that
+# to where the Build Thread catches it; there ``failure_words`` makes numbers and fixed words of it at once. The
+# thread keeps and returns only those, and ``syberlabs propose`` prints them. Nothing here scrubs: nothing is shown.
+FAILURE_DETAIL_CHARS = 300  # the most ``failure_words`` says about a failure
 STDERR_HEAD_BYTES = 400     # how much of a failed command's stderr the host reads
 FAILURE_READ_CHARS = 4000   # how much of any other failure text is read; no text made from read parts is this long
-UNREAD = "[more unread]"    # ends a text that a read limit cut: the limits bound work, and a reader is told they did
+# Ends a text that a read limit cut. A refusal's detail is one string, and the cut happens in the provider: this is
+# how the string says so to ``failure_words``, which turns it into ``more unread``.
+UNREAD = "[more unread]"
 # What the host itself writes after ``exit N:`` at the start of a Claude Code failure's detail (``claude_code``):
 # that there was no result event, or the result's subtype when it is one the Agent SDK defines (``sdk.d.ts`` of
 # 0.3.316, lines 5960 and 6027), or ``success with is_error``. With the exit code and an integer API status these
-# are the parts of a detail that are not free text (``cli.failure_words``).
+# are the parts of a detail that are not free text.
 HOST_WORDS = ("no result event", "success with is_error", "success", "error_during_execution", "error_max_turns",
               "error_max_budget_usd", "error_max_structured_output_retries")
+# What ``failure_words`` may say of a failure's text: which of these fixed words occur in it. One bit for each
+# word, printed as it is spelled here and never as the text spells it. The first tuple of each pair is matched
+# anywhere in a word (``auth`` in ``authentication_error``), the second only as whole words (``rate limit`` in
+# ``rate_limit_error``, ``pass`` not in ``passed``).
+DIAGNOSTIC_WORDS = ("billing", "certificate", "connect", "credit", "namespace", "overloaded", "quota", "refused", "resolve",
+                    "timeout", "unauthorized")
+DIAGNOSTIC_PHRASES = ("balance", "rate limit", "usage limit", "too long", "login", "expired", "forbidden", "invalid", "model",
+                      "not found", "no such file", "cannot find module", "command not found", "permission denied", "read-only",
+                      "no space", "unknown option", "usage", "timed out", "bwrap", "mount", "enoent", "eacces", "etimedout",
+                      "enotfound", "econnreset")
+CREDENTIAL_WORDS = ("auth", "basic", "bearer", "cookie", "credential", "extraheader", "hmac", "jwt", "key", "passcode",
+                    "passphrase", "passw", "pwd", "secret", "session", "signature", "token")
+CREDENTIAL_WHOLE_WORDS = ("cred", "creds", "otp", "pass", "pat", "pin", "pw", "sig", "totp")
+FLAGS = DIAGNOSTIC_PHRASES + DIAGNOSTIC_WORDS + CREDENTIAL_WORDS + CREDENTIAL_WHOLE_WORDS  # the order they are printed in
+_EXIT = re.compile(r"exit (-?[0-9]{1,10})(?::(?: |$)|$)")
+_STATUS = re.compile(r"API status ([0-9]{1,3})")
 # A terminal escape sequence that is read to its end: CSI (ESC [ ... final byte) or OSC (ESC ] ... BEL or ESC \).
 _SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -250,10 +268,11 @@ def one_line(text, limit: int = FAILURE_READ_CHARS, *, cut: bool = False) -> str
     anything was left unread. ``cut`` says the caller already left some unread (``stderr_head``).
 
     Terminal escape sequences are removed whole, so a word that colour codes were printed around or through is one
-    word again (``cli.failure_words`` tests for words); every other non-printable character is removed; each run of
+    word again (``failure_words`` tests for words); every other non-printable character is removed; each run of
     whitespace, line ends included, is one space.
 
-    **The line is not scrubbed: a credential in the text is still in it.**
+    **The line is not scrubbed: a credential in the text is still in it.** It is for a refusal's detail, on its way
+    to ``failure_words``, and not for a person.
     """
     if not isinstance(text, str):
         return ""
@@ -269,6 +288,65 @@ def stderr_head(stream, limit: int = STDERR_HEAD_BYTES) -> str:
     (``one_line``), with ``UNREAD`` after them when the stream holds more. Not scrubbed."""
     raw = stream.read(limit + 1)
     return one_line(raw[:limit].decode(errors="replace"), cut=len(raw) > limit)
+
+
+def _spoken(text: str) -> str:
+    """``text`` as the word test reads it: in lower case, every run of anything but ASCII letters and digits one
+    space, and a space at each end. A plain fold: a word spelled with look-alike letters of another script is not
+    the word."""
+    return " " + re.sub("[^a-z0-9]+", " ", text.lower()).strip() + " "
+
+
+_SPOKEN = {flag: _spoken(flag) if flag in DIAGNOSTIC_PHRASES + CREDENTIAL_WHOLE_WORDS else flag for flag in FLAGS}
+
+
+def _said(code, host, status, flags, count, unread) -> str:
+    """The line, written from numbers and this file's own words: nothing here is a string that was read."""
+    parts = [HOST_WORDS[host]] if host is not None else []
+    parts += [f"API status {status}"] if status is not None else []
+    parts += ["mentions: " + ", ".join(flags)] if flags else []
+    parts += [f"text: {count} characters" + (", more unread" if unread else "")] if count or unread else []
+    start = f"exit {code}" if code is not None else ""
+    return start + (": " if start and parts else "") + "; ".join(parts)
+
+
+def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
+    """Why a search ended in error, as one line of at most ``limit`` characters that holds nothing a provider wrote.
+
+    ``text`` is untrusted: a refusal's detail (another program's stderr, a result event's text) or an exception's
+    type and message. It is parsed into numbers and booleans, and the line is written from those (``_said``):
+
+    - what this repository's own code writes at the start of a detail, read by a closed grammar from the first
+      character: ``exit`` and the exit code; then one of ``HOST_WORDS``; then ``API status`` and a number of at most
+      three digits. Each is kept as an integer or an index, never as text;
+    - ``mentions:`` and the words of ``FLAGS`` that occur in the rest of the text, in the list's order;
+    - ``text:`` and how many characters the rest of the text has, and ``more unread`` if a read limit cut it
+      (``UNREAD``).
+
+    So every character of the line is a digit, a minus sign, or a character of a constant in this file; no rule
+    decides whether a piece of the text is safe to show, because none of it is shown. Text that imitates the line is
+    text like any other. A line too long for ``limit`` loses its last flags, then its count, then its subtype and
+    status. The Build Thread calls this where it catches the failure and keeps only what it returns.
+    """
+    line = one_line(text)
+    code = host = status = None
+    found = _EXIT.match(line)
+    if found:
+        code, line = int(found[1]), line[found.end():]
+        segment, _, rest = line.partition("; ")
+        if segment in HOST_WORDS:
+            host, line = HOST_WORDS.index(segment), rest
+        segment, _, rest = line.partition("; ")
+        found = _STATUS.fullmatch(segment)
+        if found:
+            status, line = int(found[1]), rest
+    unread = UNREAD in line
+    line = " ".join(line.replace(UNREAD, " ").split())
+    spoken = _spoken(line)
+    flags = [flag for flag in FLAGS if _SPOKEN[flag] in spoken]
+    forms = [_said(code, host, status, flags[:kept], len(line), unread) for kept in range(len(flags), -1, -1)]
+    forms += [_said(code, host, status, [], 0, False), _said(code, None, None, [], 0, False), ""]
+    return next(form for form in forms if len(form) <= max(limit, 0))
 
 
 def run_json(argv: Sequence[str], payload: dict, *, timeout: int, cwd: str | Path | None = None):

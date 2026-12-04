@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -39,98 +38,13 @@ from syberlabs import certificate
 from syberlabs import critic
 from syberlabs import githits
 from syberlabs import metrics
-from syberlabs import query_guard
 from syberlabs.build import ACT_CLASSES, Kit, hint
 from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
 from syberlabs.factory import cli as factory_cli
 from syberlabs.gitspace import Repo
-from syberlabs.providers import (FAILURE_DETAIL_CHARS, FAILURE_READ_CHARS, HOST_WORDS, UNREAD, CommandProvider, PatchProvider,
-                                 RepairProvider, one_line, split_command)
-
-# What ``failure_words`` may say of a failure's text: which of these fixed words occur in it. One bit for each
-# word, printed as it is spelled here and never as the text spells it. The first tuple of each pair is matched
-# anywhere in a word (``auth`` in ``authentication_error``), the second only as whole words (``rate limit`` in
-# ``rate_limit_error``, ``pass`` not in ``passed``).
-DIAGNOSTIC_WORDS = ("billing", "certificate", "connect", "credit", "namespace", "overloaded", "quota", "refused", "resolve",
-                    "timeout", "unauthorized")
-DIAGNOSTIC_PHRASES = ("balance", "rate limit", "usage limit", "too long", "login", "expired", "forbidden", "invalid", "model",
-                      "not found", "no such file", "cannot find module", "command not found", "permission denied", "read-only",
-                      "no space", "unknown option", "usage", "timed out", "bwrap", "mount", "enoent", "eacces", "etimedout",
-                      "enotfound", "econnreset")
-CREDENTIAL_WORDS = ("auth", "basic", "bearer", "cookie", "credential", "extraheader", "hmac", "jwt", "key", "passcode",
-                    "passphrase", "passw", "pwd", "secret", "session", "signature", "token")
-CREDENTIAL_WHOLE_WORDS = ("cred", "creds", "otp", "pass", "pat", "pin", "pw", "sig", "totp")
-FLAGS = DIAGNOSTIC_PHRASES + DIAGNOSTIC_WORDS + CREDENTIAL_WORDS + CREDENTIAL_WHOLE_WORDS  # the order they are printed in
-_EXIT = re.compile(r"exit (-?[0-9]{1,10})(?::(?: |$)|$)")
-_STATUS = re.compile(r"API status ([0-9]{1,3})")
-_FLAG = "(?:" + "|".join(map(re.escape, FLAGS)) + ")"
-_OWN = re.compile(f"(?:mentions: ({_FLAG}(?:, {_FLAG})*))?(?:; )?(?:text: ([0-9]{{1,4}}) characters(, more unread)?)?")
-
-
-def _spoken(text: str) -> str:
-    """``text`` as the word test reads it: as a reader sees it (``query_guard.fold``, which changes no ASCII text), in
-    lower case, every run of anything but ASCII letters and digits one space, and a space at each end."""
-    return " " + re.sub("[^a-z0-9]+", " ", (text if text.isascii() else query_guard.fold(text)).lower()).strip() + " "
-
-
-_SPOKEN = {flag: _spoken(flag) if flag in DIAGNOSTIC_PHRASES + CREDENTIAL_WHOLE_WORDS else flag for flag in FLAGS}
-
-
-def _said(code, host, status, flags, count, unread) -> str:
-    """The line, written from numbers and this file's own words: nothing here is a string that was read."""
-    parts = [HOST_WORDS[host]] if host is not None else []
-    parts += [f"API status {status}"] if status is not None else []
-    parts += ["mentions: " + ", ".join(flags)] if flags else []
-    parts += [f"text: {count} characters" + (", more unread" if unread else "")] if count or unread else []
-    start = f"exit {code}" if code is not None else ""
-    return start + (": " if start and parts else "") + "; ".join(parts)
-
-
-def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
-    """Why a search ended in error, as one line of at most ``limit`` characters that holds nothing a provider wrote.
-
-    ``text`` is untrusted (``Thread.search_failure``): another program's stderr, a result event's text, an exception's
-    message. It is parsed into numbers and booleans, and the line is written from those (``_said``):
-
-    - what this repository's own code writes at the start of a detail, read by a closed grammar from the first
-      character: ``exit`` and the exit code; then one of ``providers.HOST_WORDS``; then ``API status`` and a number
-      of at most three digits. Each is kept as an integer or an index, never as text;
-    - ``mentions:`` and the words of ``FLAGS`` that occur in the rest of the text, in the list's order;
-    - ``text:`` and how many characters the rest of the text has, and ``more unread`` if a read limit cut it
-      (``providers.UNREAD``).
-
-    So every character of the line is a digit, a minus sign, or a character of a constant in this file or of
-    ``HOST_WORDS``; no rule decides whether a piece of the text is safe to show, because none of it is shown. A text
-    that is already such a line is read back as the same numbers and words, so a second pass changes nothing; text
-    that imitates one puts only those on the line. A line too long for ``limit`` loses its last flags, then its
-    count, then its subtype and status.
-    """
-    line = one_line(text, FAILURE_READ_CHARS + len(UNREAD) + 1)  # what the thread holds is never cut again
-    code = host = status = None
-    found = _EXIT.match(line)
-    if found:
-        code, line = int(found[1]), line[found.end():]
-        segment, _, rest = line.partition("; ")
-        if segment in HOST_WORDS:
-            host, line = HOST_WORDS.index(segment), rest
-        segment, _, rest = line.partition("; ")
-        found = _STATUS.fullmatch(segment)
-        if found:
-            status, line = int(found[1]), rest
-    own = _OWN.fullmatch(line)
-    if own:
-        named, count, unread = (own[1] or "").split(", "), int(own[2] or 0), bool(own[3])
-        flags = [flag for flag in FLAGS if flag in named]
-    else:
-        unread = UNREAD in line
-        line = " ".join(line.replace(UNREAD, " ").split())
-        spoken, count = _spoken(line), len(line)
-        flags = [flag for flag in FLAGS if _SPOKEN[flag] in spoken]
-    forms = [_said(code, host, status, flags[:kept], count, unread) for kept in range(len(flags), -1, -1)]
-    forms += [_said(code, host, status, [], 0, False), _said(code, None, None, [], 0, False), ""]
-    return next(form for form in forms if len(form) <= max(limit, 0))
+from syberlabs.providers import CommandProvider, PatchProvider, RepairProvider, split_command
 
 
 def _kit(args) -> Kit:
@@ -746,15 +660,11 @@ def _run(kit: Kit, args) -> int:
         for candidate in found:
             scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(candidate.scope_violations + candidate.limit_violations)
             print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
-        # A search that ended in error: the code as before, then why, on the same line (failure_words: numbers and
-        # fixed words, nothing a provider wrote). The line without the words is a prefix of the line with them. The words
-        # are for a reader and decide nothing: if they cannot be made, the line is the old one, the exit status the same.
-        words = ""
-        if search["error"]:
-            try:
-                words = failure_words(thread.search_failure(search["id"]))
-            except Exception:
-                words = ""
+        # A search that ended in error: the code as before, then why, on the same line: what the thread kept of the
+        # failure, which is numbers and fixed words and nothing a provider wrote (``Thread.search_failure``). The line
+        # without the words is a prefix of the line with them. They decide nothing, and when there are none the line
+        # is the old one.
+        words = thread.search_failure(search["id"]) if search["error"] else ""
         print(f"search {search['id']} {search['stopped']}" + (f" ({search['error']})" if search["error"] else "")
               + (f": {words}" if words else "")
               + (f"; provider recommends {', '.join(search['recommended'])} (a signal, not a verdict)" if search["recommended"] else ""))
