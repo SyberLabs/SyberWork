@@ -99,7 +99,7 @@ def _refused(code: str, detail: str, repo, parent: str, commit: str) -> Rejected
 
 def _failure_text(exc: BaseException) -> str:
     """What the exception that ended a search said: a ``Rejected``'s detail, or another exception's type and
-    message, as one printable line (``providers.one_line``: read once, normalised, without its last token if it was
+    message, as one printable line (``providers.one_line``: read once, normalised, marked ``providers.UNREAD`` if it was
     longer than what is read; a provider's detail that was already read that way comes through unchanged). Untrusted
     and not scrubbed. Words for a reader only: they never change how a search ends, so anything that goes wrong in
     making them leaves none."""
@@ -897,8 +897,8 @@ class Thread:
         self.base = base["value"]["commit"]
         self.target_ref, self._create = kit._target(case_id)
         # Search id -> what the exception that ended that search in error said (``_failure_text``). Untrusted and NOT
-        # scrubbed: it may hold a credential a failing program echoed. Read through ``search_failure``; a person is
-        # shown it only through ``syberlabs.cli.failure_words``. Never journaled: it lives on this object only
+        # scrubbed: it may hold a credential a failing program echoed. Read through ``search_failure``; the CLI
+        # prints none of it (``syberlabs.cli.failure_words``). Never journaled: it lives on this object only
         # (``search_finished.error`` is a code and that record's shape is frozen).
         self._search_failures: dict[str, str] = {}
 
@@ -940,8 +940,8 @@ class Thread:
         so the same thread opened again has none. Nothing reads it to decide anything.
 
         **Untrusted and not scrubbed.** It is another program's stderr, a result event's error text or an exception's
-        message, and may hold a credential that program echoed. Do not print, log or store it as it is: the CLI
-        shows it through ``syberlabs.cli.failure_words``, which scrubs it first.
+        message, and may hold a credential that program echoed. Do not print, log or store it as it is. The CLI
+        prints none of it: ``syberlabs.cli.failure_words`` makes numbers and fixed words of it.
         """
         text = self._search_failures.get(search_id) if isinstance(search_id, str) else None
         return text if isinstance(text, str) else ""

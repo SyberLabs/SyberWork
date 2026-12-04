@@ -227,73 +227,46 @@ def feed_stdin(proc: subprocess.Popen, data: bytes) -> threading.Thread:
     return thread
 
 
-# Why a search failed, from a failing program to the person who reads it. The order is the safety property, and each
-# step is in one place:
-#
-#   1. read      one_line, stderr_head   only the first part of the text is read. This is the one limit before the
-#                                        scrubber; nothing shortens the text again until step 7.
-#   2. normalise one_line                terminal escape sequences and non-printable characters out, whitespace
-#                                        collapsed: the text is what a terminal would show, on one line.
-#   3. drop      one_line                if step 1 left text unread, the last token of the normalised text goes: a cut
-#                                        may have broken a credential into a piece no pattern recognises.
-#   4. scrub     cli.failure_words       the scrubber and the query guard see the whole normalised text.
-#   5. withhold  cli.failure_words       a free text that names a credential is withheld whole.
-#   6. mask      cli.failure_words       any other is shown only where it is plainly a word or a short number.
-#   7. cut       cli.failure_words       only then is the line cut to what is printed, at a token boundary.
-#
-# Steps 4 to 7 are in the CLI because the scrubber and the guard belong to components this one may not import
-# (``docs/architecture.declared.json``). So what steps 1 to 3 return is **not scrubbed**.
-FAILURE_DETAIL_CHARS = 300  # step 7: the most a person is shown (the cut a provider failure's detail has always had)
-STDERR_HEAD_BYTES = 400     # step 1 for a failed command's stderr: how much of it the host reads
-FAILURE_READ_CHARS = 4000   # step 1 for any other failure text; no text made from parts that were read is this long
+# Why a search failed, from a failing program to the person who reads a line about it. The failure's text is
+# untrusted and stays so: ``one_line`` and ``stderr_head`` read a bounded part of it and give it the shape of one
+# line, and that is what a refusal's detail and the Build Thread hold. **It is not scrubbed.** What a person is
+# shown of it on the ``propose`` line is numbers and fixed words only (``syberlabs.cli.failure_words``).
+FAILURE_DETAIL_CHARS = 300  # the most the ``propose`` line says about a failure
+STDERR_HEAD_BYTES = 400     # how much of a failed command's stderr the host reads
+FAILURE_READ_CHARS = 4000   # how much of any other failure text is read; no text made from read parts is this long
+UNREAD = "[more unread]"    # ends a text that a read limit cut: the limits bound work, and a reader is told they did
 # What the host itself writes after ``exit N:`` at the start of a Claude Code failure's detail (``claude_code``):
 # that there was no result event, or the result's subtype when it is one the Agent SDK defines (``sdk.d.ts`` of
 # 0.3.316, lines 5960 and 6027), or ``success with is_error``. With the exit code and an integer API status these
 # are the parts of a detail that are not free text (``cli.failure_words``).
 HOST_WORDS = ("no result event", "success with is_error", "success", "error_during_execution", "error_max_turns",
               "error_max_budget_usd", "error_max_structured_output_retries")
-# A terminal escape sequence that is read to its end: CSI (ESC [ ... final byte), OSC (ESC ] ... BEL or ESC \), or a
-# shorter escape, whose final byte is any of 0x30 to 0x7E but ``[`` and ``]`` (each member written out), so a CSI
-# or OSC without its end is not half-removed.
-_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-                       r"|\x1b[ -/]*[0-9:;<=>?@A-Z\\^_`a-z{|}~]")
-# An 8-bit control reads as ESC and a letter (U+009B is CSI); U+0085, a line end, stays whitespace.
-_C1 = {code: "\x1b" + chr(code - 0x40) for code in range(0x80, 0xA0) if not chr(code).isspace()}
+# A terminal escape sequence that is read to its end: CSI (ESC [ ... final byte) or OSC (ESC ] ... BEL or ESC \).
+_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 def one_line(text, limit: int = FAILURE_READ_CHARS, *, cut: bool = False) -> str:
-    """Steps 1 to 3 of the order above, for untrusted failure text (another program's stderr, a result event's text,
-    an exception's message): the first ``limit`` characters, normalised to one printable line, without their last
-    token if anything was left unread. ``cut`` says the caller already left some unread (``stderr_head``).
+    """The first ``limit`` characters of untrusted failure text as one printable line, with ``UNREAD`` after them if
+    anything was left unread. ``cut`` says the caller already left some unread (``stderr_head``).
 
-    Normalised means: escape sequences removed whole, so a key that colour codes were printed around or through is one
-    token again; every other non-printable character removed; each run of whitespace, line ends included, one space.
-    An escape sequence that does not end in what was read is where the text ends, as at a cut: a terminal would
-    swallow what follows it, and the token it is attached to goes with it.
+    Terminal escape sequences are removed whole, so a word that colour codes were printed around or through is one
+    word again (``cli.failure_words`` tests for words); every other non-printable character is removed; each run of
+    whitespace, line ends included, is one space.
 
-    The last token goes whenever text was left unread, whether or not the cut fell inside it: after normalising, a
-    space the cut landed on may have belonged to an escape sequence, so no token next to a cut is known to be whole.
-
-    Text that this function returned is returned unchanged when it is given again (it is shorter than the default
-    ``limit``), so a second pass cuts nothing. **The line is not scrubbed: a credential in the text is still in it.**
-    It is scrubbed where it is shown: ``syberlabs.cli.failure_words``.
+    **The line is not scrubbed: a credential in the text is still in it.**
     """
     if not isinstance(text, str):
         return ""
     cut = cut or len(text) > limit
-    text = _SEQUENCE.sub("", text[:limit].translate(_C1))
-    broken = text.find("\x1b")
-    if broken >= 0:
-        text, cut = text[:broken], True
-    if not text.isprintable():  # a text that is all printable is its own normal form: the usual second pass
+    text = _SEQUENCE.sub("", text[:limit])
+    if not text.isprintable():
         text = "".join(ch if ch.isprintable() else " " if ch.isspace() else "" for ch in text)
-    tokens = text.split()
-    return " ".join(tokens[:-1] if cut else tokens)
+    return " ".join(text.split() + [UNREAD] * cut)
 
 
 def stderr_head(stream, limit: int = STDERR_HEAD_BYTES) -> str:
-    """Steps 1 to 3 for a failed command's stderr, read from ``stream`` where it stands: its first ``limit`` bytes,
-    normalised to one line (``one_line``), without their last token when the stream holds more. Not scrubbed."""
+    """A failed command's stderr, read from ``stream`` where it stands: its first ``limit`` bytes as one line
+    (``one_line``), with ``UNREAD`` after them when the stream holds more. Not scrubbed."""
     raw = stream.read(limit + 1)
     return one_line(raw[:limit].decode(errors="replace"), cut=len(raw) > limit)
 

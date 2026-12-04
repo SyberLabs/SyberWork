@@ -420,10 +420,10 @@ def result_error_text(result) -> str:
     Claude Code reports here and not on stderr (a refused key, an exhausted balance) is why this is read at all.
 
     Each string is read once, by the order ``providers.one_line`` keeps: its first ``RESULT_TEXT_CHARS`` characters,
-    normalised, without their last token if the string is longer. The strings are then joined and nothing shortens
+    normalised, with ``providers.UNREAD`` after them if the string is longer. The strings are then joined and nothing shortens
     the line again here, so it is at most a little over ``(RESULT_ERRORS_READ + 1) * RESULT_TEXT_CHARS`` characters.
 
-    The text is not scrubbed; it joins a failure's detail and is scrubbed where a person is shown it
+    The text is not scrubbed; it joins a failure's detail, and the ``propose`` line shows none of it
     (``syberlabs.cli.failure_words``). Words for a reader only: this never raises, and whether a run failed is
     decided without it.
     """
@@ -1009,7 +1009,7 @@ class ClaudeCodeProvider(RepairProvider):
                     # text, the model's words, is never read), then what Claude Code wrote to stderr. None replaces
                     # another: a result with a subtype used to drop the stderr that said why. Untrusted text. Each
                     # part was read once and normalised where it was read (``providers.one_line``); nothing shortens
-                    # it here or later until it has been scrubbed, where a person is shown it (``cli.failure_words``).
+                    # it here. The ``propose`` line shows none of it, only numbers and fixed words (``cli.failure_words``).
                     seen = _short(subtype) or ("no result event" if transcript.result is None else None)
                     if seen == "success" and transcript.result.get("is_error") is True:
                         seen = "success with is_error"

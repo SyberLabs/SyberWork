@@ -45,123 +45,92 @@ from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
 from syberlabs.factory import cli as factory_cli
-from syberlabs.factory.harness import REDACTED, scrub
 from syberlabs.gitspace import Repo
-from syberlabs.providers import (FAILURE_DETAIL_CHARS, HOST_WORDS, CommandProvider, PatchProvider, RepairProvider, one_line,
-                                 split_command)
+from syberlabs.providers import (FAILURE_DETAIL_CHARS, FAILURE_READ_CHARS, HOST_WORDS, UNREAD, CommandProvider, PatchProvider,
+                                 RepairProvider, one_line, split_command)
 
-WITHHELD_RULES = ("secret", "url_credentials")  # the query guard's rules that withhold a failure's words whole
-
-# What ``failure_words`` asks of a failure's free text: does it name a credential at all? A text that holds one of
-# these, in any case, anywhere (inside a longer atom too: ``x-api-key``, ``MY_SECRET``, ``KeyError``) is withheld
-# whole. Where a value starts and ends is not guessed.
+# What ``failure_words`` may say of a failure's text: which of these fixed words occur in it. One bit for each
+# word, printed as it is spelled here and never as the text spells it. The first tuple of each pair is matched
+# anywhere in a word (``auth`` in ``authentication_error``), the second only as whole words (``rate limit`` in
+# ``rate_limit_error``, ``pass`` not in ``passed``).
+DIAGNOSTIC_WORDS = ("billing", "certificate", "connect", "credit", "namespace", "overloaded", "quota", "refused", "resolve",
+                    "timeout", "unauthorized")
+DIAGNOSTIC_PHRASES = ("balance", "rate limit", "usage limit", "too long", "login", "expired", "forbidden", "invalid", "model",
+                      "not found", "no such file", "cannot find module", "command not found", "permission denied", "read-only",
+                      "no space", "unknown option", "usage", "timed out", "bwrap", "mount", "enoent", "eacces", "etimedout",
+                      "enotfound", "econnreset")
 CREDENTIAL_WORDS = ("auth", "basic", "bearer", "cookie", "credential", "extraheader", "hmac", "jwt", "key", "passcode",
                     "passphrase", "passw", "pwd", "secret", "session", "signature", "token")
-# These only with no letter on either side: not ``passed``, ``mapping`` or ``SIGTERM``.
 CREDENTIAL_WHOLE_WORDS = ("cred", "creds", "otp", "pass", "pat", "pin", "pw", "sig", "totp")
-AT = "@"  # named when a whitespace token holds a URL's userinfo or an email address
-_WHOLE = {word: re.compile(f"(?<![a-z]){word}(?![a-z])") for word in CREDENTIAL_WHOLE_WORDS}
-_BEFORE_AT = re.compile(r"\w@")
-_NAMES = "|".join(map(re.escape, CREDENTIAL_WORDS + CREDENTIAL_WHOLE_WORDS + (AT,)))
-_WITHHELD = re.compile(f'detail withheld(?:: it names "(?:{_NAMES})"(?:, "(?:{_NAMES})")*)?')  # every sentence made here
-# The mask. An atom is a maximal run of letters, digits and underscores.
-MASK = REDACTED       # the one marker on the line: what the scrubber writes too
-WORD_LETTERS = 15     # the most letters in one group of a word
-ATOM_CHARS = 40       # the longest atom that is shown as a word
-NUMBER_DIGITS = 4     # the longest number that is shown
-_GROUPS = (f"[a-z]{{1,{WORD_LETTERS}}}(?:_+[a-z]{{1,{WORD_LETTERS}}})*", f"[A-Z]{{1,{WORD_LETTERS}}}(?:_+[A-Z]{{1,{WORD_LETTERS}}})*",
-           f"[A-Z][a-z]{{1,{WORD_LETTERS - 1}}}(?:_*[A-Z][a-z]{{1,{WORD_LETTERS - 1}}})*")
-_PLAIN = re.compile("|".join(f"_*{groups}_*" for groups in _GROUPS) + f"|[0-9]{{1,{NUMBER_DIGITS}}}|_+")
-_MASKS = re.compile(re.escape(MASK) + r"(?:\W*" + re.escape(MASK) + ")+")
-_EXIT = re.compile(r"exit -?[0-9]{1,10}:(?: |$)")
-_STATUS = re.compile(r"API status [0-9]{1,3}")
+FLAGS = DIAGNOSTIC_PHRASES + DIAGNOSTIC_WORDS + CREDENTIAL_WORDS + CREDENTIAL_WHOLE_WORDS  # the order they are printed in
+_EXIT = re.compile(r"exit (-?[0-9]{1,10})(?::(?: |$)|$)")
+_STATUS = re.compile(r"API status ([0-9]{1,3})")
+_FLAG = "(?:" + "|".join(map(re.escape, FLAGS)) + ")"
+_OWN = re.compile(f"(?:mentions: ({_FLAG}(?:, {_FLAG})*))?(?:; )?(?:text: ([0-9]{{1,4}}) characters(, more unread)?)?")
 
 
-def _parts(line: str) -> tuple[str, str]:
-    """``line`` as (what this repository's own code writes at its start, the free text after it). The first part
-    is read by a closed grammar from the first character on: ``exit``, a number and a colon; then one of
-    ``providers.HOST_WORDS``; then ``API status`` and a number of at most three digits. Whoever wrote the line, only
-    those fixed words and bounded numbers are ever in the first part, so a provider that imitates it gains nothing:
-    everything that is not exactly that is free text."""
-    found = _EXIT.match(line)
-    if not found:
-        return "", line
-    at = found.end()
-    for is_part in (HOST_WORDS.__contains__, _STATUS.fullmatch):
-        segment, separator, _ = line[at:].partition("; ")
-        if is_part(segment):
-            at += len(segment) + len(separator)
-    return line[:at], line[at:]
+def _spoken(text: str) -> str:
+    """``text`` as the word test reads it: as a reader sees it (``query_guard.fold``, which changes no ASCII text), in
+    lower case, every run of anything but ASCII letters and digits one space, and a space at each end."""
+    return " " + re.sub("[^a-z0-9]+", " ", (text if text.isascii() else query_guard.fold(text)).lower()).strip() + " "
 
 
-def _forms(text: str) -> tuple[str, ...]:
-    """``text`` as typed and, when it is not ASCII, as a reader sees it too (``query_guard.fold``, which changes no
-    ASCII text)."""
-    return (text,) if text.isascii() else (text, query_guard.fold(text))
+_SPOKEN = {flag: _spoken(flag) if flag in DIAGNOSTIC_PHRASES + CREDENTIAL_WHOLE_WORDS else flag for flag in FLAGS}
 
 
-def _named(text: str) -> list[str]:
-    """The credential words ``text`` names, as typed or as a reader sees it: from the fixed lists, in their order,
-    never from the text."""
-    read = _forms(text)
-    forms = [form.lower() for form in read]
-    found = [word for word in CREDENTIAL_WORDS if any(word in form for form in forms)]
-    found += [word for word, whole in _WHOLE.items() if any(whole.search(form) for form in forms)]
-    if any("@" in token and ("://" in token or _BEFORE_AT.search(token)) for form in read for token in form.split()):
-        found.append(AT)
-    return found
-
-
-def _mask(text: str) -> str:
-    """``text`` with every atom that is not plainly a word or a short number replaced by ``MASK``. A word is ASCII
-    letters in one case style: ``lower`` or ``UPPER`` groups of at most ``WORD_LETTERS`` joined by underscores, or
-    ``Capitalised`` groups of that length, joined by underscores or by nothing (``FileNotFoundError``); at most
-    ``ATOM_CHARS`` characters in all. A short number is at most ``NUMBER_DIGITS`` ASCII digits. Punctuation and
-    spacing stay, and markers with nothing else between them become one. Masking masked text changes nothing."""
-    text = re.sub(r"\w+", lambda atom: atom[0] if len(atom[0]) <= ATOM_CHARS and _PLAIN.fullmatch(atom[0]) else MASK, text)
-    return _MASKS.sub(MASK, text)
+def _said(code, host, status, flags, count, unread) -> str:
+    """The line, written from numbers and this file's own words: nothing here is a string that was read."""
+    parts = [HOST_WORDS[host]] if host is not None else []
+    parts += [f"API status {status}"] if status is not None else []
+    parts += ["mentions: " + ", ".join(flags)] if flags else []
+    parts += [f"text: {count} characters" + (", more unread" if unread else "")] if count or unread else []
+    start = f"exit {code}" if code is not None else ""
+    return start + (": " if start and parts else "") + "; ".join(parts)
 
 
 def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
-    """Why a search ended in error, as one printable line of at most ``limit`` characters that a person may be shown.
+    """Why a search ended in error, as one line of at most ``limit`` characters that holds nothing a provider wrote.
 
-    ``text`` is untrusted (``Thread.search_failure``). This is steps 4 to 7 of the order ``syberlabs.providers`` sets
-    out above ``one_line``; steps 1 to 3 were taken where the text was read, and ``one_line`` again changes nothing.
+    ``text`` is untrusted (``Thread.search_failure``): another program's stderr, a result event's text, an exception's
+    message. It is parsed into numbers and booleans, and the line is written from those (``_said``):
 
-    - Step 4, on the whole line: the repository's scrubber (``syberlabs.factory.harness.scrub``, on the line and on
-      each word), then the query guard (``query_guard.judge``, as typed and folded). A line the guard calls ``secret``
-      or ``url_credentials`` is withheld whole, as the rule's own words.
-    - Step 5: the line is split (``_parts``). If its free text names a credential (``_named``: a credential word
-      anywhere in it, or a token with a URL's userinfo or an email address), all of the free text is withheld and a
-      fixed sentence says which words were found. No rule says where a credential's value starts or ends.
-    - Step 6: otherwise the free text is masked (``_mask``): only what is plainly a word or a short number is shown.
-    - Step 7, last: the cut to ``limit``, at a token boundary; a withheld detail is the longest fixed form that fits.
+    - what this repository's own code writes at the start of a detail, read by a closed grammar from the first
+      character: ``exit`` and the exit code; then one of ``providers.HOST_WORDS``; then ``API status`` and a number
+      of at most three digits. Each is kept as an integer or an index, never as text;
+    - ``mentions:`` and the words of ``FLAGS`` that occur in the rest of the text, in the list's order;
+    - ``text:`` and how many characters the rest of the text has, and ``more unread`` if a read limit cut it
+      (``providers.UNREAD``).
 
-    What this cannot know: a credential that is itself plain words or short numbers, in a text that names none.
+    So every character of the line is a digit, a minus sign, or a character of a constant in this file or of
+    ``HOST_WORDS``; no rule decides whether a piece of the text is safe to show, because none of it is shown. A text
+    that is already such a line is read back as the same numbers and words, so a second pass changes nothing; text
+    that imitates one puts only those on the line. A line too long for ``limit`` loses its last flags, then its
+    count, then its subtype and status.
     """
-    limit = max(limit, 0)
-    line = " ".join(scrub(word) for word in scrub(one_line(text)).split())
-    for form in _forms(line):
-        rule = query_guard.judge(form)  # the first rule broken, in the order of RULES: these two come first
-        if rule in WITHHELD_RULES:
-            return next((said for said in ("detail withheld: " + query_guard.WHY[rule], "detail withheld")
-                         if len(said) <= limit), "")
-    head, free = _parts(line)
-    fixed = _WITHHELD.fullmatch(free) or any(free == "detail withheld: " + query_guard.WHY[rule] for rule in WITHHELD_RULES)
-    named = [] if fixed else _named(free)
-    if named:
-        free = "detail withheld: it names " + ", ".join(f'"{word}"' for word in named)
-    elif not fixed:
-        free = _mask(free)
-    line = head + free
-    if len(line) <= limit:
-        return line
-    if named or fixed:
-        return next((said for said in (head + "detail withheld", "detail withheld") if len(said) <= limit), "")
-    room = max(limit - len(" ..."), 0)
-    kept = line[:room + 1]  # one character past the room: a token that ends exactly there is whole
-    kept = kept[:kept.rfind(" ") + 1].rstrip()
-    return kept + " ..." if kept else "..."[:limit]
+    line = one_line(text, FAILURE_READ_CHARS + len(UNREAD) + 1)  # what the thread holds is never cut again
+    code = host = status = None
+    found = _EXIT.match(line)
+    if found:
+        code, line = int(found[1]), line[found.end():]
+        segment, _, rest = line.partition("; ")
+        if segment in HOST_WORDS:
+            host, line = HOST_WORDS.index(segment), rest
+        segment, _, rest = line.partition("; ")
+        found = _STATUS.fullmatch(segment)
+        if found:
+            status, line = int(found[1]), rest
+    own = _OWN.fullmatch(line)
+    if own:
+        named, count, unread = (own[1] or "").split(", "), int(own[2] or 0), bool(own[3])
+        flags = [flag for flag in FLAGS if flag in named]
+    else:
+        unread = UNREAD in line
+        line = " ".join(line.replace(UNREAD, " ").split())
+        spoken, count = _spoken(line), len(line)
+        flags = [flag for flag in FLAGS if _SPOKEN[flag] in spoken]
+    forms = [_said(code, host, status, flags[:kept], count, unread) for kept in range(len(flags), -1, -1)]
+    forms += [_said(code, host, status, [], 0, False), _said(code, None, None, [], 0, False), ""]
+    return next(form for form in forms if len(form) <= max(limit, 0))
 
 
 def _kit(args) -> Kit:
@@ -777,8 +746,8 @@ def _run(kit: Kit, args) -> int:
         for candidate in found:
             scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(candidate.scope_violations + candidate.limit_violations)
             print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
-        # A search that ended in error: the code as before, then why, on the same line (failure_words: scrubbed,
-        # withheld or masked, and bounded). The line without the words is a prefix of the line with them. The words
+        # A search that ended in error: the code as before, then why, on the same line (failure_words: numbers and
+        # fixed words, nothing a provider wrote). The line without the words is a prefix of the line with them. The words
         # are for a reader and decide nothing: if they cannot be made, the line is the old one, the exit status the same.
         words = ""
         if search["error"]:
