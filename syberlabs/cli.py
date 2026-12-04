@@ -55,27 +55,36 @@ def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
     """Why a search ended in error, as one printable line of at most ``limit`` characters that a person may be shown.
 
     ``text`` is untrusted: the head of another program's stderr, a result event's subtype and error text, an
-    exception's message (``Thread.search_failure``). In order:
+    exception's message (``Thread.search_failure``). This is steps 4 and 5 of the order ``syberlabs.providers`` sets
+    out above ``one_line``; steps 1 to 3 (read once, normalise, drop the last token if anything was left unread) were
+    taken where the text was read.
 
-    1. It is given one line's shape (``providers.one_line``: the first ``4 * limit`` characters, no terminal escape
-       or other non-printable character, single spaces).
-    2. Credential shapes are removed with the repository's scrubber, ``syberlabs.factory.harness.scrub`` (the shared
-       ``_patterns.SECRET`` shapes, bearer tokens, private keys, the value of a ``KEY=value`` whose key names a
-       credential), on the whole line and then on each word, as ``scrub_argv`` does for each argument.
-    3. The query guard judges what is left as it judges an outbound lookup (``query_guard.judge``, as typed and
-       folded). A line it still calls ``secret`` or ``url_credentials`` (a URL with a user or password before the
-       host, which the scrubber does not rewrite) is withheld whole: the answer is then the rule's own words.
-    4. The cut to ``limit`` comes last, so it never splits a credential.
+    - ``one_line`` is applied again first. For text that went through it, it changes nothing and cuts nothing; for
+      text given here directly it is steps 1 to 3.
+    - Step 4, on the whole of that line. Credential shapes are removed with the repository's scrubber,
+      ``syberlabs.factory.harness.scrub`` (the shared ``_patterns.SECRET`` shapes, bearer tokens, private keys, the
+      value of a ``KEY=value`` whose key names a credential), on the line and then on each word, as ``scrub_argv``
+      does for each argument. Then the query guard judges what is left as it judges an outbound lookup
+      (``query_guard.judge``, as typed and folded). A line it still calls ``secret`` or ``url_credentials`` (a URL
+      with a user or password before the host, which the scrubber does not rewrite) is withheld whole: the answer is
+      then the rule's own words.
+    - Step 5, last: the line is cut to ``limit`` at a token boundary. Nothing is cut between the read and here, so no
+      limit can fall inside a credential before the scrubber and the guard have seen it whole.
 
     No credential pattern is defined here. What neither the scrubber nor the guard recognizes is not removed: a key of
     no known shape after a header name such as ``x-api-key:``, a path, an email address.
     """
-    line = " ".join(scrub(word) for word in scrub(one_line(text, 4 * limit)).split())
+    line = " ".join(scrub(word) for word in scrub(one_line(text)).split())
     for form in (line, query_guard.fold(line)):
         rule = query_guard.judge(form)  # the first rule broken, in the order of RULES: these two come first
         if rule in WITHHELD_RULES:
             return "detail withheld: " + query_guard.WHY[rule]
-    return line if len(line) <= limit else line[:limit - 3] + "..."
+    if len(line) <= limit:
+        return line
+    room = max(limit - len(" ..."), 0)
+    kept = line[:room + 1]  # one character past the room: a token that ends exactly there is whole
+    kept = kept[:kept.rfind(" ") + 1].rstrip()
+    return kept + " ..." if kept else "..."[:limit]
 
 
 def _kit(args) -> Kit:

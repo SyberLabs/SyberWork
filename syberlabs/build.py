@@ -99,8 +99,10 @@ def _refused(code: str, detail: str, repo, parent: str, commit: str) -> Rejected
 
 def _failure_text(exc: BaseException) -> str:
     """What the exception that ended a search said: a ``Rejected``'s detail, or another exception's type and
-    message, as one bounded printable line (``providers.one_line``). Untrusted and not scrubbed. Words for a reader
-    only: they never change how a search ends, so anything that goes wrong in making them leaves none."""
+    message, as one printable line (``providers.one_line``: read once, normalised, without its last token if it was
+    longer than what is read; a provider's detail that was already read that way comes through unchanged). Untrusted
+    and not scrubbed. Words for a reader only: they never change how a search ends, so anything that goes wrong in
+    making them leaves none."""
     try:
         return one_line(exc.detail if isinstance(exc, Rejected) else f"{type(exc).__name__}: {exc}")
     except Exception:
