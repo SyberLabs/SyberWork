@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -44,18 +45,71 @@ from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
 from syberlabs.factory import cli as factory_cli
-from syberlabs.factory.harness import scrub
+from syberlabs.factory.harness import REDACTED, scrub
 from syberlabs.gitspace import Repo
 from syberlabs.providers import FAILURE_DETAIL_CHARS, CommandProvider, PatchProvider, RepairProvider, one_line, split_command
 
 WITHHELD_RULES = ("secret", "url_credentials")  # the query guard's rules that withhold a failure's words whole
+
+# The mask (``failure_words``, step 5). An atom is a maximal run of letters, digits and underscores.
+MASK = REDACTED       # the one marker on the line: what the scrubber writes too
+WORD_LETTERS = 15     # the most letters between underscores in an atom that is shown as a word
+ATOM_CHARS = 40       # the longest atom that is shown as a word
+NUMBER_DIGITS = 4     # the longest number that is shown
+# A credential label: an atom (hyphens included) that holds one of these, in any case, before ``:`` or ``=``.
+CREDENTIAL_LABELS = ("authorization", "cookie", "credential", "key", "passw", "pwd", "secret", "token")
+AUTH_SCHEMES = ("basic", "bearer", "token")  # in any case: the whitespace token after one is a credential
+_UNITS = (f"[a-z]{{1,{WORD_LETTERS}}}", f"[A-Z]{{1,{WORD_LETTERS}}}", f"[A-Z][a-z]{{1,{WORD_LETTERS - 1}}}")
+_PLAIN = re.compile("|".join(f"_*{unit}(?:_+{unit})*_*" for unit in _UNITS) + f"|[0-9]{{1,{NUMBER_DIGITS}}}|_+")
+_VALUE = r"(\S*\w\S*)"  # a whitespace token that holds an atom: ``...`` alone is not a value
+_LABELLED = re.compile(r"(?i)(?:%s)[\w-]*['\"]?\s?[:=]\s?%s" % ("|".join(CREDENTIAL_LABELS), _VALUE))
+_SCHEMED = re.compile(r"(?i)\b(?:%s)\s%s" % ("|".join(AUTH_SCHEMES), _VALUE))
+_BEFORE_AT = re.compile(r"\w@")
+_MASKS = re.compile(re.escape(MASK) + r"(?:\W*" + re.escape(MASK) + ")+")
+
+
+def _mask(line: str) -> str:
+    """``line`` with everything that is not plainly a word masked. The question is not "is this a credential?", which
+    a list of shapes always answers too late, but "is this plainly a word?". On one normalised line:
+
+    - An atom is shown only if it is a word or a short number. A word is ASCII letters, in groups of at most
+      ``WORD_LETTERS`` between underscores, all groups in one case style (``lower``, ``UPPER`` or ``Capitalised``), at
+      most ``ATOM_CHARS`` characters in all. A short number is at most ``NUMBER_DIGITS`` ASCII digits. Any other
+      atom (letters with digits, mixed case, a long run, a letter or digit outside ASCII) becomes ``MASK`` in place.
+      Punctuation and spacing stay.
+    - After a credential label (``CREDENTIAL_LABELS``) and ``:`` or ``=``, with or without a space on either side of
+      the separator, the value is masked to the end of its whitespace token, even if it is a plain word.
+    - The whitespace token after an authentication scheme word (``AUTH_SCHEMES``) is masked, plain word or not.
+    - A whitespace token that holds ``://`` and ``@``, or ``@`` straight after an atom character (a URL's userinfo,
+      an email address), is masked whole. A leading ``@``, as in a scoped package path, is not such a token.
+    - Markers with nothing but punctuation and spacing between them become one.
+
+    Over-removal is expected: request ids, hashes, versions with letters, CamelCase names. What is still shown of a
+    credential: one that is itself plain words or short numbers and follows no label, scheme word or ``@``.
+    Masking a line that was masked changes nothing.
+    """
+    spans = [token.span() for token in re.finditer(r"\S+", line)
+             if "@" in token[0] and ("://" in token[0] or _BEFORE_AT.search(token[0]))]
+    for rule in (_LABELLED, _SCHEMED):
+        at = 0
+        while found := rule.search(line, at):
+            spans.append(found.span(1))
+            at = found.start(1)  # on from the value, not past it: a value can be a label or a scheme word itself
+    parts, end = [], 0
+    for start, stop in sorted(spans):
+        if start >= end:
+            parts += [line[end:start], MASK]
+        end = max(end, stop)
+    line = "".join(parts) + line[end:]
+    line = re.sub(r"\w+", lambda atom: atom[0] if len(atom[0]) <= ATOM_CHARS and _PLAIN.fullmatch(atom[0]) else MASK, line)
+    return _MASKS.sub(MASK, line)
 
 
 def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
     """Why a search ended in error, as one printable line of at most ``limit`` characters that a person may be shown.
 
     ``text`` is untrusted: the head of another program's stderr, a result event's subtype and error text, an
-    exception's message (``Thread.search_failure``). This is steps 4 and 5 of the order ``syberlabs.providers`` sets
+    exception's message (``Thread.search_failure``). This is steps 4 to 6 of the order ``syberlabs.providers`` sets
     out above ``one_line``; steps 1 to 3 (read once, normalise, drop the last token if anything was left unread) were
     taken where the text was read.
 
@@ -67,18 +121,21 @@ def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
       does for each argument. Then the query guard judges what is left as it judges an outbound lookup
       (``query_guard.judge``, as typed and folded). A line it still calls ``secret`` or ``url_credentials`` (a URL
       with a user or password before the host, which the scrubber does not rewrite) is withheld whole: the answer is
-      then the rule's own words.
-    - Step 5, last: the line is cut to ``limit`` at a token boundary. Nothing is cut between the read and here, so no
-      limit can fall inside a credential before the scrubber and the guard have seen it whole.
-
-    No credential pattern is defined here. What neither the scrubber nor the guard recognizes is not removed: a key of
-    no known shape after a header name such as ``x-api-key:``, a path, an email address.
+      then the rule's own words, or ``detail withheld`` alone, or nothing, whichever is the longest that fits.
+    - Step 5: the mask (``_mask``). What the scrubber and the guard did not recognize is shown only if it is plainly
+      a word or a short number; a value after a credential label or a scheme word, and a token with a URL's userinfo
+      or an email address, is masked whatever it is.
+    - Step 6, last: the line is cut to ``limit`` at a token boundary. Nothing is cut between the read and here, so no
+      limit can fall inside a credential before the scrubber, the guard and the mask have seen it whole.
     """
+    limit = max(limit, 0)
     line = " ".join(scrub(word) for word in scrub(one_line(text)).split())
     for form in (line, query_guard.fold(line)):
         rule = query_guard.judge(form)  # the first rule broken, in the order of RULES: these two come first
         if rule in WITHHELD_RULES:
-            return "detail withheld: " + query_guard.WHY[rule]
+            return next((said for said in ("detail withheld: " + query_guard.WHY[rule], "detail withheld")
+                         if len(said) <= limit), "")
+    line = _mask(line)
     if len(line) <= limit:
         return line
     room = max(limit - len(" ..."), 0)
@@ -700,8 +757,8 @@ def _run(kit: Kit, args) -> int:
         for candidate in found:
             scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(candidate.scope_violations + candidate.limit_violations)
             print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
-        # A search that ended in error: the code as before, then why, on the same line (one line, scrubbed and
-        # bounded: failure_words). The line without the words is a prefix of the line with them. The words are for
+        # A search that ended in error: the code as before, then why, on the same line (one line, scrubbed, masked
+        # and bounded: failure_words). The line without the words is a prefix of the line with them. The words are for
         # a reader and decide nothing: if they cannot be made, the line is the old one and the exit status the same.
         words = ""
         if search["error"]:

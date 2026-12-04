@@ -13,7 +13,10 @@ then dropped where the search ends (``Thread.propose``). These tests pin what is
 - the detail is untrusted text, and no part of a credential the scrubber or the query guard knows reaches the
   printed line or the journal, wherever a limit falls. The order carries that (``syberlabs.providers``, above
   ``one_line``): the text is read once with a read limit, normalised whole, loses its last token if anything was
-  left unread, is scrubbed and judged whole, and only then is cut to what is printed;
+  left unread, is scrubbed and judged whole, is masked, and only then is cut to what is printed;
+- the mask does not ask whether a text is a credential but whether it is plainly a word: an atom (letters, digits,
+  underscores) is shown only as a word or a short number, and a value after a credential label or a scheme word, or
+  a token with a URL's userinfo or an email address, is not shown whatever it is;
 - the detail is words only: ``stopped``, ``error``, the refusal reasons and the exit status are what they were.
 
 The text is held unscrubbed on the thread (read through ``Thread.search_failure``) and scrubbed where it is shown
@@ -45,7 +48,7 @@ from syberlabs import claude_code
 from syberlabs import cli as cli_module
 from syberlabs import providers
 from syberlabs.claude_code import BIN_ENV, RESULT_ERRORS_READ, RESULT_TEXT_CHARS, result_error_text
-from syberlabs.cli import failure_words
+from syberlabs.cli import MASK, failure_words
 from syberlabs.cli import main as cli
 from syberlabs.providers import (FAILURE_DETAIL_CHARS, FAILURE_READ_CHARS, STDERR_HEAD_BYTES, CommandProvider,
                                  FunctionProvider, one_line, split_command, stderr_head)
@@ -65,6 +68,14 @@ RECIPES = {
     "PEM_BODY": ("MIIEvQ", "Gc9w", 16),     # the body of a private key block
     "KEY_VALUE": ("n0shape", "Wz4", 5),     # the value of a ``KEY=value`` whose key names a credential: no shape
     "PASSWORD": ("hunter2", "Xy5", 3),      # the password of a URL's userinfo: no shape
+    # What no pattern of the scrubber or the guard knows. The last three are plain words: only where they stand
+    # (after a label and a separator) says what they are.
+    "OPAQUE": ("opaqueCustomer", "Credential123", 1),  # the critical review's value after ``x-api-key:``
+    "BASIC": ("dXNlcjpw", "YXNz", 4),
+    "SLASHED": ("pa/ss", "Wd7/", 3),        # a URL password with a slash: not a URL with credentials to the guard
+    "QUERY_WORD": ("staple", "horse", 1),
+    "SPACED_WORD": ("correct", "horse", 1),
+    "EQUALS_WORD": ("battery", "staple", 1),
 }
 VALUES = {name: prefix + unit * times for name, (prefix, unit, times) in RECIPES.items()}
 ANTHROPIC_KEY, GITHUB_TOKEN, BEARER, PASSWORD = (VALUES[name] for name in ("ANTHROPIC_KEY", "GITHUB_TOKEN", "BEARER", "PASSWORD"))
@@ -145,10 +156,22 @@ SHAPES = (
     ("a private key block", "-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----"),
     ("a KEY=value pair", "ANTHROPIC_API_KEY={KEY_VALUE}"),
     ("a URL with a user and password", URL),
-    # The critical review's case: an escape sequence that holds a space, inside the URL's userinfo.
+    # The critical review's case on 95800b8: an escape sequence that holds a space, inside the URL's userinfo.
     ("a URL with an escape in its userinfo", "https://deploy:{PASSWORD}\x1b[0 m@git.example.test/org/repo.git"),
 )
 REVIEWED = SHAPES[-1][1]
+# What the mask closes (each was shown on 6263f7d): template -> what is shown of it.
+MASKED = {
+    "x-api-key: {OPAQUE}": "x-api-key: " + MASK,  # the critical review's case on 6263f7d
+    "Authorization: Basic {BASIC}": "Authorization: " + MASK,
+    "https://api.example.test/v1/messages?beta=true&access_token={QUERY_WORD}":
+        f"https://api.example.test/{MASK}/messages?beta=true&access_token={MASK}",
+    "https://deploy:{SLASHED}@git.example.test/org/repo.git": MASK,
+    "password: {SPACED_WORD}": "password: " + MASK,
+    "ANTHROPIC_API_KEY = {EQUALS_WORD}": "ANTHROPIC_API_KEY = " + MASK,
+}
+HEADER = next(iter(MASKED))
+SHAPES += tuple((template.split("{")[0], template) for template in MASKED)
 TAIL = " and more words after it"
 SEQUENCE = re.compile(r"\x1b\[[0-9; ]*m")
 CHANNELS = {  # where a failure text is read -> (what the line says before it, the read limit on the text)
@@ -173,24 +196,37 @@ def detail(channel: str, text: str) -> str:
 
 
 def lead(length: int, padded: bool) -> str:
-    """``length`` characters that end a token. ``padded``: nearly all of them colour codes, which normalising
-    removes, so what follows lands at the start of the printed line however far into the read it is."""
+    """``length`` characters of plain words that end a token. ``padded``: nearly all of them colour codes, which
+    normalising removes, so what follows lands at the start of the printed line however far into the read it is."""
     if length <= 0:
         return ""
-    if not padded or length < 12:
-        return "e" * (length - 1) + " "
-    pads, rest = divmod(length - 6, 4)
-    return "\x1b[0m" * pads + "e" * (rest + 5) + " "
+    pads = (length - 12) // 4 if padded and length >= 12 else 0
+    return "\x1b[0m" * pads + ("notwithstanding " * length)[4 * pads - length:]
+
+
+def odd_atoms(line: str) -> list[str]:
+    """The atoms of ``line`` (runs of letters, digits and underscores) that are neither plainly a word, nor a short
+    number, nor part of the marker: the structural property of a printed line is that there are none. Written apart
+    from ``cli._mask``: letters in groups of at most 15 between underscores, one case style, 40 characters."""
+    found = []
+    for atom in re.findall(r"\w+", line.replace(MASK, " ")):
+        groups = [group for group in atom.split("_") if group]
+        word = len(atom) <= 40 and all(group.isascii() and group.isalpha() and len(group) <= 15 for group in groups) and (
+            all(map(str.islower, groups)) or all(map(str.isupper, groups)) or all(map(str.istitle, groups)))
+        if not (word or (atom.isascii() and atom.isdigit() and len(atom) <= 4)):
+            found.append(atom)
+    return found
 
 
 def marks(construct: str) -> list[int]:
     """Where a limit is put, counted from the start of ``construct``: before it, across it, at its end, just after
-    it, and at every position inside and just after each escape sequence it holds."""
+    it, well after it (the construct and what follows it are in full view), and at every position inside and just
+    after each escape sequence it holds."""
     n = len(construct)
-    found = {0, 1, 3, RUN, n // 3, n // 2, 2 * n // 3, n - 3, n - 1, n, n + 1}
+    found = {0, 1, 3, RUN, n // 3, n // 2, 2 * n // 3, n - 3, n - 1, n, n + 1, n + 40}
     for match in SEQUENCE.finditer(construct):
         found |= set(range(match.start() + 1, match.end() + 2))
-    return sorted(at for at in found if 0 <= at <= n + 1)
+    return sorted(at for at in found if 0 <= at <= n + 40)
 
 
 def cases() -> list[tuple]:
@@ -231,9 +267,9 @@ class Words(unittest.TestCase):
 
     def test_what_the_scrubber_rewrites_stays_readable_and_a_url_with_credentials_is_withheld_whole(self):
         self.assertEqual(failure_words(say("exit 1: API Error: 401 invalid x-api-key {ANTHROPIC_KEY} (request req_1)")),
-                         "exit 1: API Error: 401 invalid x-api-key <redacted> (request req_1)")
+                         "exit 1: API Error: 401 invalid x-api-key <redacted> (request <redacted>)")
         self.assertEqual(failure_words(say("exit 1: Authorization: Bearer {BEARER} was refused")),
-                         "exit 1: Authorization: Bearer <redacted> was refused")
+                         "exit 1: Authorization: <redacted> was refused")
         # The scrubber has no rule for a URL's userinfo; the query guard recognizes it, so nothing of the line is shown.
         self.assertEqual(failure_words(say(f"exit 128: fatal: unable to access '{URL}': 403")), WITHHELD_URL)
         # The guard reports the first rule broken; an email address beside the URL does not hide the URL from it.
@@ -289,9 +325,15 @@ class Words(unittest.TestCase):
         self.assertGreater(len(shown), FAILURE_DETAIL_CHARS - len("word "))
         self.assertEqual(shown.split(), ["exit", "1:"] + ["word"] * (len(shown.split()) - 3) + ["..."])
         self.assertEqual(failure_words("exit 1: short"), "exit 1: short")
-        self.assertEqual(failure_words("x" * 3000), "...", "one token longer than the bound: none of it")
-        exact = "exit 1: " + "w" * (FAILURE_DETAIL_CHARS - len("exit 1: "))
-        self.assertEqual(failure_words(exact), exact, "exactly the bound: nothing is cut")
+        self.assertEqual(failure_words("-" * 3000), "...", "one token longer than the bound: none of it")
+        exact = "exit 1: " + lead(FAILURE_DETAIL_CHARS - len("exit 1: ") + 1, False).rstrip()
+        self.assertEqual((failure_words(exact), len(exact)), (exact, FAILURE_DETAIL_CHARS), "exactly the bound: nothing is cut")
+        # The bound holds for every answer, a withheld detail's included: the longest fixed form that fits, or nothing.
+        for limit, shown in ((63, WITHHELD_URL), (62, "detail withheld"), (15, "detail withheld"), (14, ""), (0, ""), (-1, "")):
+            self.assertEqual(failure_words(say("exit 128: " + URL), limit), shown, limit)
+        for limit in (0, 1, 3, 4, 8, 20):
+            self.assertLessEqual(len(failure_words("exit 1: " + "word " * 200, limit)), limit)
+        self.assertEqual(failure_words("exit 1: " + "word " * 200, 20), "exit 1: word ...")
         # A key that straddles the bound is scrubbed first, so the cut never leaves a piece of it.
         for before in range(FAILURE_DETAIL_CHARS - len(ANTHROPIC_KEY) - 2, FAILURE_DETAIL_CHARS + 2):
             shown = failure_words("x" * before + " " + ANTHROPIC_KEY + " tail")
@@ -303,6 +345,57 @@ class Words(unittest.TestCase):
             self.assertEqual(one_line(value), "")
             self.assertEqual(failure_words(value), "")
 
+    def test_what_no_pattern_knew_is_masked(self):
+        """The shapes the scrubber and the guard have no rule for. Each was shown whole on 6263f7d."""
+        for template, masked in MASKED.items():
+            with self.subTest(template):
+                shown = failure_words(say("exit 1: " + template + " was refused"))
+                self.assertEqual(shown, "exit 1: " + masked + " was refused")
+                self.assertEqual(shows(shown, named(template)), [])
+        # A value is masked for where it stands, plain word or not, and one that is itself a label or a scheme word
+        # does not hide the next. An atom is shown only as a word or a short number.
+        for text, shown in (
+                ("the password=hunter next", f"the password={MASK} next"),
+                ('{"password": "hunter"} next', '{"password": ' + MASK + " next"),
+                ("Set-Cookie: sid=hunter; Path=/", f"Set-Cookie: {MASK} Path=/"),
+                ("token Bearer hunter stays", f"token {MASK} stays"),
+                ("password: token: hunter stays", f"password: {MASK} stays"),
+                ("basic hunter, then Token hunter.", f"basic {MASK} then Token {MASK}"),
+                ("mail ops@example.test or deploy@host:path", f"mail {MASK} or {MASK}"),
+                ("'@scope/pkg' in node_modules/@scope/pkg", "'@scope/pkg' in node_modules/@scope/pkg"),
+                ("ftp://host/a@b and \uff53\uff45\uff43 and caf\u00e9", f"{MASK} and {MASK} and {MASK}"),
+                ("hash 9f86d081884c7d65, id req_011CS, v2", f"hash {MASK}, id {MASK}"),
+                ("OpaqueCustomerValue aGVsbG8 abcdefghijklmnop abcdefghijklmno", f"{MASK} abcdefghijklmno"),
+                ("codes 12345 1234 0 and 4111-1111-1111-11111", f"codes {MASK} 1234 0 and 4111-1111-1111-{MASK}"),
+                ("max_tokens: 4096 of error_max_structured_output_retries", f"max_tokens: {MASK} of error_max_structured_output_retries"),
+                ("password: ... and Bearer ...", "password: ... and Bearer ...")):
+            with self.subTest(text):
+                self.assertEqual(failure_words(text), shown)
+                self.assertEqual(odd_atoms(shown), [])
+                self.assertEqual(failure_words(shown), shown, "masking a masked line changes nothing")
+
+    def test_a_realistic_failure_line_stays_readable(self):
+        for line in (
+                "exit 1: success with is_error; API status 401; Invalid API key \u00b7 Fix external API key",
+                "exit 1: error_during_execution; Credit balance is too low",
+                "exit 1: no result event; Error: Cannot find module '@anthropic-ai/claude-code/cli.js'",
+                "exit 127: no result event; /bin/sh: 1: claude: not found",
+                "exit 3: no result event; error: unknown option '--restricted' (Did you mean --restrict?)",
+                'exit 1: error_during_execution; API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'):
+            self.assertEqual(failure_words(line), line)
+        # What over-removal costs: a request id, a CamelCase name, the word after "token".
+        for line, shown in (
+                ('exit 1: no result event; API Error: 401 {"type":"error","error":{"type":"authentication_error",'
+                 '"message":"invalid x-api-key"},"request_id":"req_011CSHoEeqs5C35K2UUqR7Fy"}',
+                 'exit 1: no result event; API Error: 401 {"type":"error","error":{"type":"authentication_error",'
+                 '"message":"invalid x-api-key"},"request_id":"' + MASK + '"}'),
+                ("FileNotFoundError: [Errno 2] No such file or directory: 'claude'",
+                 MASK + ": [Errno 2] No such file or directory: 'claude'"),
+                ("exit 1: no result event; OAuth token has expired. Please run /login",
+                 f"exit 1: no result event; {MASK} token {MASK} expired. Please run /login")):
+            self.assertEqual(failure_words(line), shown)
+            self.assertEqual(failure_words(shown), shown)
+
     def test_the_stderr_head_is_normalised_and_loses_its_last_token_when_more_was_written(self):
         self.assertEqual(stderr_head(io.BytesIO(b"short\r\n and \x1b[1mwhole\x1b[0m\n")), "short and whole")
         exact = b"a" * (STDERR_HEAD_BYTES - 6) + b" whole"
@@ -313,7 +406,7 @@ class Words(unittest.TestCase):
 
 
 class Matrix(unittest.TestCase):
-    """No part of a credential the scrubber or the guard knows is shown, wherever a limit falls."""
+    """No part of a credential is shown and every atom shown is plainly a word, wherever a limit falls."""
 
     def test_no_run_of_a_known_credential_is_shown_wherever_a_limit_falls(self):
         listed = cases()
@@ -324,14 +417,16 @@ class Matrix(unittest.TestCase):
             shown = failure_words(held)
             where = (shape, channel, kind, padded, coloured, mark)
             self.assertEqual(shows(shown, named(template)), [], where)
+            self.assertEqual(odd_atoms(shown), [], where)  # the property itself: only words, short numbers, the marker
+            self.assertEqual(failure_words(shown), shown, where)
             self.assertLessEqual(len(shown), FAILURE_DETAIL_CHARS, where)
             self.assertTrue(shown.isprintable() and shown == " ".join(shown.split()), where)
             self.assertEqual(one_line(held), held, where)
         # The list is fixed: these are its sizes, by where the text is read and which limit is placed.
-        self.assertEqual(counts, {("stderr", "read"): 750, ("errors", "read"): 750, ("result", "read"): 750,
-                                  ("exception", "read"): 750, ("stderr", "print"): 572, ("errors", "print"): 572,
-                                  ("exception", "print"): 572})
-        self.assertEqual(len(listed), 4716)
+        self.assertEqual(counts, {("stderr", "read"): 1162, ("errors", "read"): 1162, ("result", "read"): 1162,
+                                  ("exception", "read"): 1162, ("stderr", "print"): 912, ("errors", "print"): 912,
+                                  ("exception", "print"): 912})
+        self.assertEqual(len(listed), 7384)
 
     def test_the_reviewed_case_at_each_limit(self):
         """A URL whose userinfo holds an escape sequence with a space in it. The read limit, then the print bound,
@@ -427,7 +522,7 @@ class Search(FailingCase):
         # ... and a person is shown it only through failure_words.
         self.assertEqual(failure_words(thread.search_failure("s1")),
                          "exit 1: no result event; API Error: 401 for key <redacted> retrying with <redacted> "
-                         "> Authorization: Bearer <redacted>")
+                         "> Authorization: <redacted>")
         other = kit.start("Add a CSV export, with a remote", paths=["src/", "tests/"])
         stderr = f"fatal: unable to access '{URL}': The requested URL returned error: 403\n"
         self.assertEqual(other.propose(self.provider(kit, other, self.failing("remote", exit=128, stderr=stderr))), [])
@@ -459,8 +554,9 @@ class Search(FailingCase):
 
         self.assertEqual(thread.propose(FunctionProvider(broken, name="broken", revision="1")), [])
         self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual(failure_words(thread.search_failure("s1")),
-                         "RuntimeError: adapter state lost while holding <redacted>")
+        self.assertTrue(thread.search_failure("s1").startswith("RuntimeError: adapter state lost while holding ghp_"))
+        self.assertEqual(failure_words(thread.search_failure("s1")),  # a CamelCase name is not plainly a word
+                         "<redacted>: adapter state lost while holding <redacted>")
 
     def test_text_that_cannot_be_made_changes_nothing(self):
         kit = self.kit()
@@ -598,7 +694,7 @@ class Search(FailingCase):
         self.assertEqual(thread.propose(self.provider(kit, thread, self.failing("keys", exit=1, result=result))), [])
         self.assertIn(ANTHROPIC_KEY, thread.search_failure("s1"), "unscrubbed on the thread, as its docstring says")
         self.assertEqual(failure_words(thread.search_failure("s1")),
-                         "exit 1: error_during_execution; 401 for key <redacted>; sent Authorization: Bearer <redacted>; "
+                         "exit 1: error_during_execution; 401 for key <redacted>; sent Authorization: <redacted> "
                          "and <redacted>")
         other = kit.start("Add a CSV export, with a remote", paths=["src/", "tests/"])
         result = {"subtype": "success", "is_error": True, "num_turns": 0, "result": f"fatal: unable to access '{URL}': 403"}
@@ -610,21 +706,19 @@ class Search(FailingCase):
             self.assertNotIn(text, journal, "the journal holds the code, never the text")
 
     def test_real_runs_across_each_limit_show_and_journal_no_credential_and_end_as_before(self):
-        """A sample of ``cases()`` through real runs of the stand-in, on one thread: every shape, on stderr and in
-        the result event, with the read limit in the middle of the credential (plain) and three characters before
-        its end (colour codes around it and ahead of it); and every shape in an exception's message. Each run must
-        leave on the thread exactly what ``detail`` computes, so ``Matrix`` speaks for real runs too."""
+        """A sample of ``cases()`` through real runs of the stand-in, on one thread: every shape once, in turn on
+        stderr, in ``errors``, in ``result`` and in an exception's message, with the read limit in the middle of the
+        credential (plain) or three characters before its end (colour codes around it and ahead of it). Each run
+        must leave on the thread exactly what ``detail`` computes, so ``Matrix`` speaks for real runs too: what a
+        channel does to a text does not depend on the shape in it, so each place and each kind is run, not each
+        pair of them with each shape."""
         listed = cases()
         chosen = []
-        for shape, template in SHAPES:
-            for channel in ("stderr", "errors", "exception"):
-                plain = [case for case in listed if case[:5] == (shape, channel, "read", False, False)]
-                padded = [case for case in listed if case[:5] == (shape, channel, "read", True, True)]
-                middle = len(say(template)) // 2
-                chosen.append(next(case for case in plain if case[5] == middle))
-                chosen.append(next(case for case in padded if case[5] == len(say("\x1b[1;31m" + template + "\x1b[0m")) - 3))
-        chosen += [case for case in listed if case[1:5] == ("result", "read", True, False) and case[5] == RUN]
-        self.assertEqual(len(chosen), 2 * 3 * len(SHAPES) + len(SHAPES))
+        for number, (shape, template) in enumerate(SHAPES):
+            channel, padded = tuple(CHANNELS)[number % 4], number // 4 % 2 == 1
+            mark = len(say("\x1b[1;31m" + template + "\x1b[0m")) - 3 if padded else len(say(template)) // 2
+            chosen.append(next(case for case in listed if case[:6] == (shape, channel, "read", padded, padded, mark)))
+        self.assertEqual({(case[1], case[3]) for case in chosen}, {(channel, padded) for channel in CHANNELS for padded in (False, True)})
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
         expected = []
@@ -645,6 +739,7 @@ class Search(FailingCase):
             held = thread.search_failure(f"s{number}")
             self.assertEqual(held, detail(channel, say(template)), where)
             self.assertEqual(shows(failure_words(held), named(template)), [], where)
+            self.assertEqual(odd_atoms(failure_words(held)), [], where)
         history = thread.history()
         self.assertEqual([(e["body"]["stopped"], e["body"]["error"]) for e in history if e["kind"] == "search_finished"], expected)
         refused = [e["body"]["value"]["reason"] for e in history if e["kind"] == "observed" and e["body"]["key"] == "proposal_refused"]
@@ -704,7 +799,7 @@ class ProposeLine(FailingCase):
         self.assertEqual(code, 0, out + err)
         kept = (err or out)[-800:]
         self.assertTrue(kept.startswith("search s1 error (provider_failed): exit 1: no result event; API Error: 401 "
-                                        "authentication_error for <redacted> token <redacted> Authorization: Bearer "
+                                        "authentication_error for <redacted> token <redacted> Authorization: "
                                         "<redacted> trace line"), kept)
         self.assertEqual(kept.count("\n"), 1, "one line")
         self.assertLessEqual(len(kept), len("search s1 error (provider_failed): ") + FAILURE_DETAIL_CHARS + 1)
@@ -754,6 +849,36 @@ class ProposeLine(FailingCase):
                 self.assertEqual(shows(out, [PASSWORD]), [])
                 self.assertNotIn("deploy:", out)
         self.assertEqual(shows(self.journal_bytes(), [PASSWORD]), [])
+
+    def test_the_header_case_prints_no_part_of_the_value(self):
+        """The critical review's case on 6263f7d through the command Syber runs: an opaque value after
+        ``x-api-key:``, on stderr and in a result event's ``errors``, with the read limit and then the print bound
+        before, inside and after the value. Each printed line is also what the functions give (``detail``, then
+        ``failure_words``), so this is the case at function level too."""
+        self.started()
+        text, value = say(HEADER), VALUES["OPAQUE"]
+        marks = {"before": text.index(value), "inside": text.index(value) + len(value) // 2, "after": len(text) + 3}
+        number = 0
+        for channel in ("stderr", "errors"):
+            for kind in ("read", "print"):
+                for where, mark in marks.items():
+                    number += 1
+                    ahead = (lead(CHANNELS[channel][1] - mark, True) if kind == "read"
+                             else lead(FAILURE_DETAIL_CHARS - len(CHANNELS[channel][0]) - mark, False))
+                    template = ahead + HEADER + TAIL
+                    options = {"stderr": template} if channel == "stderr" else {"result": {
+                        "subtype": "error_during_execution", "is_error": True, "num_turns": 0, "errors": [template]}}
+                    with self.subTest(channel=channel, limit=kind, value=where):
+                        expected = failure_words(detail(channel, say(template)))
+                        claude = self.claude_bin(f"header-{number}", exit=1, **options)
+                        code, out, err = self.run_cli(*SYBER_PROPOSE, env={BIN_ENV: claude})
+                        self.assertEqual((code, out, err), (0, f"search s{number} error (provider_failed): {expected}\n", ""))
+                        self.assertEqual(shows(out, [value]), [])
+                        self.assertNotIn("opaque", out)
+                        self.assertEqual(odd_atoms(expected), [])
+                        # The value is read whole only when the limit falls after it, and is the marker then.
+                        self.assertEqual(out.count("x-api-key: " + MASK), int(where == "after"))
+        self.assertEqual((number, shows(self.journal_bytes(), [value])), (12, []))
 
     def test_an_api_refusal_in_the_result_event_reaches_the_line_and_a_success_text_never_does(self):
         """Nothing on stderr, no turn, an error only in the result event: the line now says what the API said."""

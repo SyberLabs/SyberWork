@@ -231,22 +231,25 @@ def feed_stdin(proc: subprocess.Popen, data: bytes) -> threading.Thread:
 # step is in one place:
 #
 #   1. read      one_line, stderr_head   only the first part of the text is read. This is the one limit before the
-#                                        scrubber; nothing shortens the text again until step 5.
+#                                        scrubber; nothing shortens the text again until step 6.
 #   2. normalise one_line                terminal escape sequences and non-printable characters out, whitespace
 #                                        collapsed: the text is what a terminal would show, on one line.
 #   3. drop      one_line                if step 1 left text unread, the last token of the normalised text goes: a cut
 #                                        may have broken a credential into a piece no pattern recognises.
 #   4. scrub     cli.failure_words       the scrubber and the query guard see the whole normalised text.
-#   5. cut       cli.failure_words       only then is the line cut to what is printed, at a token boundary.
+#   5. mask      cli.failure_words       what is left is shown only where it is plainly a word or a short number.
+#   6. cut       cli.failure_words       only then is the line cut to what is printed, at a token boundary.
 #
-# Steps 4 and 5 are in the CLI because the scrubber and the guard belong to components this one may not import
+# Steps 4 to 6 are in the CLI because the scrubber and the guard belong to components this one may not import
 # (``docs/architecture.declared.json``). So what steps 1 to 3 return is **not scrubbed**.
-FAILURE_DETAIL_CHARS = 300  # step 5: the most a person is shown (the cut a provider failure's detail has always had)
+FAILURE_DETAIL_CHARS = 300  # step 6: the most a person is shown (the cut a provider failure's detail has always had)
 STDERR_HEAD_BYTES = 400     # step 1 for a failed command's stderr: how much of it the host reads
 FAILURE_READ_CHARS = 4000   # step 1 for any other failure text; no text made from parts that were read is this long
 # A terminal escape sequence that is read to its end: CSI (ESC [ ... final byte), OSC (ESC ] ... BEL or ESC \), or a
-# shorter escape. The last form leaves out ``[`` and ``]``, so a CSI or OSC without its end is not half-removed.
-_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~]")
+# shorter escape, whose final byte is any of 0x30 to 0x7E but ``[`` and ``]`` (each member written out), so a CSI
+# or OSC without its end is not half-removed.
+_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                       r"|\x1b[ -/]*[0-9:;<=>?@A-Z\\^_`a-z{|}~]")
 # An 8-bit control reads as ESC and a letter (U+009B is CSI); U+0085, a line end, stays whitespace.
 _C1 = {code: "\x1b" + chr(code - 0x40) for code in range(0x80, 0xA0) if not chr(code).isspace()}
 
