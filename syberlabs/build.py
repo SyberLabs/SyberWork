@@ -894,9 +894,9 @@ class Thread:
                            "run start again with the same objective to complete it, or forget it")
         self.base = base["value"]["commit"]
         self.target_ref, self._create = kit._target(case_id)
-        # Search id -> what the exception that ended that search in error said (``_failure_text``). Private, because
-        # it is untrusted and NOT scrubbed: it may hold a credential a failing program echoed. A person is shown it
-        # only through ``syberlabs.cli.failure_words``, and it is never journaled: it lives on this object only
+        # Search id -> what the exception that ended that search in error said (``_failure_text``). Untrusted and NOT
+        # scrubbed: it may hold a credential a failing program echoed. Read through ``search_failure``; a person is
+        # shown it only through ``syberlabs.cli.failure_words``. Never journaled: it lives on this object only
         # (``search_finished.error`` is a code and that record's shape is frozen).
         self._search_failures: dict[str, str] = {}
 
@@ -927,6 +927,22 @@ class Thread:
     def unattended(self) -> bool:
         """True when ``start`` recorded the ``unattended`` host observation on this thread."""
         return self._latest(UNATTENDED) is not None
+
+    def search_failure(self, search_id: str) -> str:
+        """What the exception that ended search ``search_id`` in error said, as one bounded printable line
+        (``providers.one_line``), or ``""``: for a search that did not end in error, for one whose exception said
+        nothing, and for a search this object did not run.
+
+        Read-only, and in memory only: the text is kept on the ``Thread`` object whose ``propose`` ran the search, for
+        as long as that object lives. It is never journaled (the journal holds the code, ``search_finished.error``),
+        so the same thread opened again has none. Nothing reads it to decide anything.
+
+        **Untrusted and not scrubbed.** It is another program's stderr, a result event's error text or an exception's
+        message, and may hold a credential that program echoed. Do not print, log or store it as it is: the CLI
+        shows it through ``syberlabs.cli.failure_words``, which scrubs it first.
+        """
+        text = self._search_failures.get(search_id) if isinstance(search_id, str) else None
+        return text if isinstance(text, str) else ""
 
     def read_scope(self) -> dict:
         attached = self._latest("sources")

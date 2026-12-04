@@ -7,12 +7,15 @@ then dropped where the search ends (``Thread.propose``). These tests pin what is
 - a failed Claude Code run (non-zero exit with stderr, no result event, a result with an error subtype) and a failed
   provider command each put their detail on the line ``propose`` prints, after the code, so the old line is a prefix
   of the new one;
+- a result event that marks an error (``is_error`` true, or a subtype other than ``success``) adds what it says went
+  wrong, which is where Claude Code reports an API refusal when stderr is empty; a result that marks success is
+  never read, because its text is the model's words;
 - the detail is untrusted text: a credential in it (an Anthropic-style key, a GitHub token, a bearer header, a URL
   with a user and password) never reaches the printed line or the journal, the line is one line with no control
   character or terminal escape, and it is cut at ``FAILURE_DETAIL_CHARS``;
 - the detail is words only: ``stopped``, ``error``, the refusal reasons and the exit status are what they were.
 
-The text is held unscrubbed on the thread (``Thread._search_failures``) and scrubbed where it is shown
+The text is held unscrubbed on the thread (read through ``Thread.search_failure``) and scrubbed where it is shown
 (``cli.failure_words``): the scrubber and the query guard belong to components the Build Thread may not import
 (``docs/architecture.declared.json``).
 
@@ -33,9 +36,10 @@ from unittest import mock
 
 import tests.test_claude_code as cc
 import tests.test_syber_line0_contract as line0
+from syberlabs import claude_code
 from syberlabs import cli as cli_module
 from syberlabs import providers
-from syberlabs.claude_code import BIN_ENV
+from syberlabs.claude_code import BIN_ENV, RESULT_ERRORS_READ, result_error_text
 from syberlabs.cli import failure_words
 from syberlabs.cli import main as cli
 from syberlabs.providers import (FAILURE_DETAIL_CHARS, STDERR_HEAD_BYTES, CommandProvider, FunctionProvider, one_line,
@@ -49,6 +53,7 @@ PASSWORD = "hunter2" + "Xy5" * 3  # the password of a URL's userinfo: no known s
 URL = f"https://deploy:{PASSWORD}@git.example.test/org/repo.git"
 SECRETS = (ANTHROPIC_KEY, GITHUB_TOKEN, BEARER, PASSWORD)
 WITHHELD_URL = "detail withheld: it contains a URL with a user name or password"
+MODEL_WORDS = "MODEL-WORDS the assistant wrote as its answer"  # a success result's text: never read
 # What Syber's builder runs (tests/test_syber_line0_contract.py, SYBER_ARGV): the consumer of the printed line.
 SYBER_PROPOSE = line0.SYBER_ARGV["propose"]
 
@@ -116,7 +121,7 @@ class Words(unittest.TestCase):
         self.assertEqual(failure_words(painted), "exit 1: <redacted> end")
 
     def test_one_line_gives_a_shape_and_scrubs_nothing(self):
-        """The Build Thread's half: what it keeps is not safe to show, and says so (``Thread._search_failures``)."""
+        """The Build Thread's half: what it keeps is not safe to show, and says so (``Thread.search_failure``)."""
         self.assertEqual(one_line(f"exit 1:\n key {ANTHROPIC_KEY}\n at {URL}"), f"exit 1: key {ANTHROPIC_KEY} at {URL}")
         self.assertEqual(one_line("word " * 400), ("word " * 240).strip(), "only the first 1,200 characters are read")
 
@@ -197,7 +202,7 @@ class Search(FailingCase):
                 self.assertEqual(found, [])
                 self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]),
                                  "the codes and the refusal are what they were")
-                self.assertEqual(thread._search_failures, {"s1": expected})
+                self.assertEqual(thread.search_failure("s1"), expected)
                 self.assertEqual(failure_words(expected), expected, "nothing in it to scrub: shown as it is")
 
     def test_a_result_that_ended_on_max_turns_is_still_not_a_failure(self):
@@ -207,7 +212,7 @@ class Search(FailingCase):
                               result={"subtype": "error_max_turns", "is_error": True, "num_turns": 4})
         self.assertEqual(thread.propose(self.provider(kit, thread, claude, max_calls=1)), [])
         self.assertEqual(self.outcome(thread), ("completed", None, ["no_change"]))
-        self.assertEqual(thread._search_failures, {}, "a search that did not end in error leaves no failure text")
+        self.assertEqual(thread.search_failure("s1"), "", "a search that did not end in error leaves no failure text")
 
     def test_a_credential_on_stderr_is_scrubbed_when_shown_and_never_journaled(self):
         kit = self.kit()
@@ -216,17 +221,17 @@ class Search(FailingCase):
                   f"> Authorization: Bearer {BEARER}\n")
         self.assertEqual(thread.propose(self.provider(kit, thread, self.failing("leaky", exit=1, stderr=stderr))), [])
         # The thread holds what the failure said, unscrubbed (the Build Thread may not import the scrubber) ...
-        self.assertEqual(thread._search_failures["s1"],
+        self.assertEqual(thread.search_failure("s1"),
                          f"exit 1: no result event; API Error: 401 for key {ANTHROPIC_KEY} retrying with {GITHUB_TOKEN} "
                          f"> Authorization: Bearer {BEARER}")
         # ... and a person is shown it only through failure_words.
-        self.assertEqual(failure_words(thread._search_failures["s1"]),
+        self.assertEqual(failure_words(thread.search_failure("s1")),
                          "exit 1: no result event; API Error: 401 for key <redacted> retrying with <redacted> "
                          "> Authorization: Bearer <redacted>")
         other = kit.start("Add a CSV export, with a remote", paths=["src/", "tests/"])
         stderr = f"fatal: unable to access '{URL}': The requested URL returned error: 403\n"
         self.assertEqual(other.propose(self.provider(kit, other, self.failing("remote", exit=128, stderr=stderr))), [])
-        self.assertEqual(failure_words(other._search_failures["s1"]), WITHHELD_URL)
+        self.assertEqual(failure_words(other.search_failure("s1")), WITHHELD_URL)
         journal = self.journal_bytes()
         for secret in SECRETS:
             self.assertNotIn(secret.encode(), journal)
@@ -242,7 +247,7 @@ class Search(FailingCase):
                           "sys.exit(2)\n", encoding="utf-8")
         self.assertEqual(thread.propose(CommandProvider([PY, str(script)], name="command", revision="1")), [])
         self.assertEqual(self.outcome(thread), ("error", "provider_failed", []))
-        self.assertEqual(failure_words(thread._search_failures["s1"]),
+        self.assertEqual(failure_words(thread.search_failure("s1")),
                          "exit 2: Traceback: adapters/anthropic_adapter.py not found key <redacted>")
 
     def test_a_provider_that_raises_anything_else_is_provider_error_with_its_text(self):
@@ -254,7 +259,7 @@ class Search(FailingCase):
 
         self.assertEqual(thread.propose(FunctionProvider(broken, name="broken", revision="1")), [])
         self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual(failure_words(thread._search_failures["s1"]),
+        self.assertEqual(failure_words(thread.search_failure("s1")),
                          "RuntimeError: adapter state lost while holding <redacted>")
 
     def test_text_that_cannot_be_made_changes_nothing(self):
@@ -270,11 +275,111 @@ class Search(FailingCase):
 
         self.assertEqual(thread.propose(FunctionProvider(broken, name="broken", revision="1")), [])
         self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual(thread._search_failures, {})
+        self.assertEqual(thread.search_failure("s1"), "")
         with mock.patch.object(providers, "_ESCAPE", None):  # giving the text its shape fails: still the same ending
             self.assertEqual(thread.propose(FunctionProvider(lambda space: 1 / 0, name="broken", revision="1")), [])
         self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual(thread._search_failures, {})
+        self.assertEqual((thread.search_failure("s1"), thread.search_failure("s2")), ("", ""))
+
+    def test_the_failure_text_is_read_only_through_one_documented_way(self):
+        kit = self.kit()
+        thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
+        self.assertEqual(thread.propose(FunctionProvider(lambda space: 1 / 0, name="broken", revision="1")), [])
+        self.assertEqual(thread.search_failure("s1"), "ZeroDivisionError: division by zero")
+        for unknown in ("s2", "", None, 1, ["s1"]):
+            self.assertEqual(thread.search_failure(unknown), "", "a search this object did not run, or no search id")
+        # In memory only: the same thread opened again has the code in its journal and no text.
+        again = kit.open(thread.id)
+        self.assertEqual(self.outcome(again), ("error", "provider_error", []))
+        self.assertEqual(again.search_failure("s1"), "")
+
+    def test_a_result_that_marks_an_error_says_what_went_wrong(self):
+        """The two failed orders of 2026-11-20 were over in seconds with no turn. Claude Code reports an API refusal
+        in the result event, not always on stderr (``SDKResultMessage`` in ``sdk.d.ts`` of the Agent SDK 0.3.316)."""
+        kit = self.kit()
+        for number, (name, result, expected) in enumerate((
+                ("errors", {"subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+                            "errors": ["Credit balance is too low", "second\nline"]},
+                 "exit 1: error_during_execution; Credit balance is too low; second line"),
+                ("api", {"subtype": "success", "is_error": True, "api_error_status": 401, "num_turns": 0,
+                         "result": "Invalid API key\nFix external API key"},
+                 "exit 1: success with is_error; API status 401; Invalid API key Fix external API key"),
+                # An error subtype without the flag: its errors are read, a ``result`` text beside them is not.
+                ("subtype", {"subtype": "error_during_execution", "is_error": False, "num_turns": 0,
+                             "errors": ["startup failed"], "result": MODEL_WORDS},
+                 "exit 1: error_during_execution; startup failed")), 1):
+            with self.subTest(name):
+                thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
+                claude = self.failing(name, exit=1, stderr="", result=result)
+                self.assertEqual(thread.propose(self.provider(kit, thread, claude, max_calls=3)), [])
+                self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]),
+                                 "the codes and the refusal are what they were")
+                self.assertEqual(thread.search_failure("s1"), expected)
+                self.assertEqual(failure_words(expected), expected)
+
+    def test_a_result_that_marks_success_is_never_read(self):
+        """A success result's ``result`` is the model's words: not a reason, and not the host's to print."""
+        kit = self.kit()
+        for number, (name, result) in enumerate((
+                ("flag false", {"subtype": "success", "is_error": False, "num_turns": 1, "result": MODEL_WORDS,
+                                "errors": [MODEL_WORDS], "api_error_status": 500}),
+                ("flag not a boolean", {"subtype": "success", "is_error": "true", "num_turns": 1, "result": MODEL_WORDS}),
+                ("no flag", {"subtype": "success", "num_turns": 1, "result": MODEL_WORDS})), 1):
+            with self.subTest(name):
+                self.assertEqual(result_error_text(result), "")
+                thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
+                claude = self.failing(f"success-{number}", exit=1, stderr="boom\n", result=result)
+                self.assertEqual(thread.propose(self.provider(kit, thread, claude, max_calls=3)), [])
+                self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]))
+                self.assertEqual(thread.search_failure("s1"), "exit 1: success; boom")
+        # The text decides nothing: a run that exits 0 with an error-marking result ends as it always did.
+        thread = kit.start("Add a CSV export, exit 0", paths=["src/", "tests/"])
+        claude = self.failing("zero", exit=0, result={"subtype": "success", "is_error": True, "num_turns": 0,
+                                                      "result": "Invalid API key"})
+        self.assertEqual(thread.propose(self.provider(kit, thread, claude, max_calls=1)), [])
+        self.assertEqual(self.outcome(thread), ("completed", None, ["no_change"]))
+        self.assertEqual(thread.search_failure("s1"), "")
+
+    def test_a_malformed_or_long_error_result_changes_nothing(self):
+        for value in (None, "text", 3, ["result"], {}, {"is_error": True}, {"subtype": 7, "is_error": True, "errors": "no"}):
+            self.assertEqual(result_error_text(value), "")
+        long = result_error_text({"subtype": "error_during_execution", "errors": ["word " * 2000] + ["next"] * 9})
+        self.assertLessEqual(len(long), STDERR_HEAD_BYTES)
+        self.assertEqual(set(long.split()), {"word"}, "one bounded line; the second error is past the bound")
+        many = result_error_text({"subtype": "error_during_execution", "errors": [f"e{n}" for n in range(9)]})
+        self.assertEqual(many, "; ".join(f"e{n}" for n in range(RESULT_ERRORS_READ)))
+        with mock.patch.object(claude_code, "one_line", side_effect=RuntimeError("no shape")):
+            self.assertEqual(result_error_text({"subtype": "error_during_execution", "errors": ["x"]}), "")
+        kit = self.kit()
+        for number, result in enumerate((
+                {"subtype": "error_during_execution", "is_error": True, "errors": {"a": 1}, "result": 5, "api_error_status": True},
+                {"subtype": "error_during_execution", "is_error": True, "errors": [None, 3, ["x"], {"y": 1}], "result": ["z"]}), 1):
+            with self.subTest(number):
+                thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
+                claude = self.failing(f"malformed-{number}", exit=1, result=result)
+                self.assertEqual(thread.propose(self.provider(kit, thread, claude, max_calls=3)), [])
+                self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]))
+                self.assertEqual(thread.search_failure("s1"), "exit 1: error_during_execution")
+
+    def test_a_credential_in_a_result_error_is_scrubbed_or_withheld_and_never_journaled(self):
+        kit = self.kit()
+        thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
+        result = {"subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+                  "errors": [f"401 for key {ANTHROPIC_KEY}", f"sent Authorization: Bearer {BEARER}", f"and {GITHUB_TOKEN}"]}
+        self.assertEqual(thread.propose(self.provider(kit, thread, self.failing("keys", exit=1, result=result))), [])
+        self.assertIn(ANTHROPIC_KEY, thread.search_failure("s1"), "unscrubbed on the thread, as its docstring says")
+        self.assertEqual(failure_words(thread.search_failure("s1")),
+                         "exit 1: error_during_execution; 401 for key <redacted>; sent Authorization: Bearer <redacted>; "
+                         "and <redacted>")
+        other = kit.start("Add a CSV export, with a remote", paths=["src/", "tests/"])
+        result = {"subtype": "success", "is_error": True, "num_turns": 0, "result": f"fatal: unable to access '{URL}': 403"}
+        self.assertEqual(other.propose(self.provider(kit, other, self.failing("userinfo", exit=1, result=result))), [])
+        self.assertEqual(failure_words(other.search_failure("s1")), WITHHELD_URL)
+        journal = self.journal_bytes()
+        for secret in SECRETS:
+            self.assertNotIn(secret.encode(), journal)
+        for text in (b"401 for key", b"unable to access", b"with is_error", b"detail withheld"):
+            self.assertNotIn(text, journal, "the journal holds the code, never the text")
 
 
 class ProposeLine(FailingCase):
@@ -335,6 +440,29 @@ class ProposeLine(FailingCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out, f"search s1 error (provider_failed): {WITHHELD_URL}\n")
         self.assertNotIn(PASSWORD, out)
+
+    def test_an_api_refusal_in_the_result_event_reaches_the_line_and_a_success_text_never_does(self):
+        """Nothing on stderr, no turn, an error only in the result event: the line now says what the API said."""
+        self.started()
+        refused = {"subtype": "success", "is_error": True, "api_error_status": 401, "num_turns": 0, "duration_ms": 900,
+                   "result": f"Invalid API key {ANTHROPIC_KEY}\nFix external API key"}
+        code, out, err = self.run_cli(*SYBER_PROPOSE,
+                                      env={BIN_ENV: " ".join(self.failing("refused", exit=1, result=refused))})
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "search s1 error (provider_failed): exit 1: success with is_error; API status 401; "
+                              "Invalid API key <redacted> Fix external API key\n")
+        startup = {"subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+                   "errors": ["Credit balance is too low"]}
+        code, out, err = self.run_cli(*SYBER_PROPOSE,
+                                      env={BIN_ENV: " ".join(self.failing("startup", exit=1, result=startup))})
+        self.assertEqual((code, out, err), (0, "search s2 error (provider_failed): exit 1: error_during_execution; "
+                                               "Credit balance is too low\n", ""))
+        answered = {"subtype": "success", "is_error": False, "num_turns": 1, "result": MODEL_WORDS}
+        code, out, err = self.run_cli(*SYBER_PROPOSE,
+                                      env={BIN_ENV: " ".join(self.failing("answered", exit=1, result=answered))})
+        self.assertEqual((code, out, err), (0, "search s3 error (provider_failed): exit 1: success\n", ""))
+        for text in (ANTHROPIC_KEY.encode(), b"Invalid API key", b"Credit balance", b"MODEL-WORDS"):
+            self.assertNotIn(text, self.journal_bytes())
 
     def test_a_failing_command_and_a_passing_search_print_as_before(self):
         self.started()

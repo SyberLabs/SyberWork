@@ -54,8 +54,8 @@ WITHHELD_RULES = ("secret", "url_credentials")  # the query guard's rules that w
 def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
     """Why a search ended in error, as one printable line of at most ``limit`` characters that a person may be shown.
 
-    ``text`` is untrusted: the head of another program's stderr, a result subtype, an exception's message
-    (``Thread._search_failures``). In order:
+    ``text`` is untrusted: the head of another program's stderr, a result event's subtype and error text, an
+    exception's message (``Thread.search_failure``). In order:
 
     1. It is given one line's shape (``providers.one_line``: the first ``4 * limit`` characters, no terminal escape
        or other non-printable character, single spaces).
@@ -697,7 +697,7 @@ def _run(kit: Kit, args) -> int:
         words = ""
         if search["error"]:
             try:
-                words = failure_words(thread._search_failures.get(search["id"]))
+                words = failure_words(thread.search_failure(search["id"]))
             except Exception:
                 words = ""
         print(f"search {search['id']} {search['stopped']}" + (f" ({search['error']})" if search["error"] else "")

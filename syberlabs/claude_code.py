@@ -148,8 +148,8 @@ from syberlabs import githits_pace, query_guard
 from syberlabs.checks import _stop
 from syberlabs.errors import Rejected
 from syberlabs.gitspace import MAX_FILE_BYTES, Repo
-from syberlabs.providers import (RepairProvider, USAGE_FIELDS, current_meter, feed_stdin, model_usage, refuse, split_command,
-                                 stderr_head, tool_usage)
+from syberlabs.providers import (STDERR_HEAD_BYTES, RepairProvider, USAGE_FIELDS, current_meter, feed_stdin, model_usage,
+                                 one_line, refuse, split_command, stderr_head, tool_usage)
 from syberlabs.query_guard import query_text
 from syberlabs.search import SearchSpace
 
@@ -396,6 +396,48 @@ def unrecorded_lookup(call: dict) -> dict:
 
 def _short(value, limit: int = 64) -> str | None:
     return value if isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() else None
+
+
+RESULT_ERRORS_READ = 4  # how many of an error result's ``errors`` the host reads into a failure's detail
+
+
+def result_error_text(result) -> str:
+    """What a result event that marks an error says went wrong, as one line of untrusted text of at most
+    ``STDERR_HEAD_BYTES`` characters; ``""`` for anything else.
+
+    The shape is ``SDKResultMessage`` in the Claude Agent SDK's type definitions (``sdk.d.ts`` of
+    ``@anthropic-ai/claude-agent-sdk`` 0.3.316, whose bundled binary is Claude Code). A result marks an error when
+    its ``is_error`` is ``true`` or its ``subtype`` is a string other than ``success``. Only then is it read:
+
+    - ``errors`` (``SDKResultError.errors: string[]``): its first ``RESULT_ERRORS_READ`` strings;
+    - ``api_error_status`` (``SDKResultSuccess.api_error_status?: number | null``): the status, when an integer;
+    - ``result`` (``SDKResultSuccess.result: string``), and only when ``is_error`` is ``true``: the types say that a
+      ``success`` result carries the final assistant text there or, "with is_error true, the error text when the
+      turn ended on an API error".
+
+    **A result that does not mark an error is never read: its ``result`` is the model's words.** An API failure that
+    Claude Code reports here and not on stderr (a refused key, an exhausted balance) is why this is read at all.
+
+    The text is not scrubbed (see ``providers.one_line``); it joins a failure's detail and is scrubbed where a person
+    is shown it (``syberlabs.cli.failure_words``). Words for a reader only: this never raises, and whether a run
+    failed is decided without it.
+    """
+    try:
+        if not isinstance(result, dict):
+            return ""
+        failed, subtype = result.get("is_error") is True, result.get("subtype")
+        if not (failed or (isinstance(subtype, str) and subtype != "success")):
+            return ""
+        parts, errors, status = [], result.get("errors"), result.get("api_error_status")
+        if type(status) is int:
+            parts.append(f"API status {status}")
+        if isinstance(errors, list):
+            parts += [one_line(error, STDERR_HEAD_BYTES) for error in errors[:RESULT_ERRORS_READ]]
+        if failed:
+            parts.append(one_line(result.get("result"), STDERR_HEAD_BYTES))
+        return one_line("; ".join(part for part in parts if part), STDERR_HEAD_BYTES)
+    except Exception:
+        return ""
 
 
 def _count(value) -> int:
@@ -958,12 +1000,16 @@ class ClaudeCodeProvider(RepairProvider):
                 subtype = (transcript.result or {}).get("subtype")
                 if failure is None and (transcript.result is None or (code != 0 and subtype != "error_max_turns")):
                     # What the host saw (the exit code; the result's subtype, or that there was no result), then
-                    # what Claude Code wrote to stderr. Neither replaces the other: a result with a subtype used to
-                    # drop the stderr that said why. Untrusted text, uncut here: it is scrubbed, and only then
-                    # cut, where a person is shown it (``syberlabs.cli.failure_words``).
+                    # what a result that marks an error says went wrong (``result_error_text``; a success result's
+                    # text, the model's words, is never read), then what Claude Code wrote to stderr. None replaces
+                    # another: a result with a subtype used to drop the stderr that said why. Untrusted text: it
+                    # is scrubbed, and only then cut, where a person is shown it (``syberlabs.cli.failure_words``).
                     seen = _short(subtype) or ("no result event" if transcript.result is None else None)
+                    if seen == "success" and transcript.result.get("is_error") is True:
+                        seen = "success with is_error"
+                    said = result_error_text(transcript.result)
                     failure = Rejected("provider_failed",
-                                       f"exit {code}: " + "; ".join(part for part in (seen, stderr.strip()) if part))
+                                       f"exit {code}: " + "; ".join(part for part in (seen, said, stderr.strip()) if part))
                 if failure is None:
                     changes, skipped = read_changes(tree, commit)
         finally:
