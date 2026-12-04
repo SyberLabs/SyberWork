@@ -4,19 +4,17 @@ On 2026-11-20 two factory orders failed in seconds and all that was recorded was
 (provider_failed)``: the detail was composed and then dropped where the search ends (``Thread.propose``). Pinned here:
 
 - a failed Claude Code run or provider command says why on the line ``propose`` prints, after the code, so the old
-  line is a prefix of the new one; a result event that marks an error adds what it says went wrong; a result that
-  marks success is never read, because its text is the model's words;
-- what the failure said is untrusted, and nothing of it is kept. Where the Build Thread catches the exception that
-  ended the search, ``providers.failure_words`` parses its text into numbers and booleans and writes one line from
-  those: the exit code, a subtype the SDK defines and an integer API status (what this repository's own code wrote
-  at its start), which words of two fixed lists occur in the rest (``mentions:``), and how many characters the rest
-  has and whether a read limit cut it (``text:``). Every character of the line is a digit or a character of a
-  constant in the code;
-- the thread keeps that line and ``Thread.search_failure`` returns it; ``propose`` prints it as it is. No rule
-  decides whether a piece of the text is safe to keep or show. The property is tested directly: a line taken apart
-  by its grammar and written again from its numbers and the listed words is the same line; and nothing reachable
-  from the ``Thread`` object after a failed search holds a planted credential;
-- the detail is words only: ``stopped``, ``error``, the refusal reasons and the exit status are what they were.
+  line is a prefix of the new one;
+- the reason comes from fields whose values the Claude Agent SDK gives as fixed lists (``sdk.d.ts`` of
+  ``@anthropic-ai/claude-agent-sdk`` 0.3.316): the result's subtype, ``api_error_status``, ``terminal_reason`` and
+  ``startup_failure_reason``, an assistant event's ``error``, and a rejected ``rate_limit_event``. A value is
+  written as its list spells it, and anything else as ``other``. No text a failing program or the API wrote is read
+  for the line: a result event's ``errors`` and ``result`` are not read at all, and a command's stderr and an
+  exception's message stay in the exception, past what ``providers.failure_words`` reads;
+- the thread keeps the line and ``Thread.search_failure`` returns it; ``propose`` prints it as it is. Tested
+  directly: the line is the same whatever text the failure carries; each line is made of the grammar's own words
+  and digits; and nothing reachable from the ``Thread`` object after a failed search holds a planted credential;
+- ``stopped``, ``error``, the refusal reasons and the exit status are what they were.
 
 No model is called: ``claude`` is a stand-in script. Every credential is a fake built from a recipe; a text for the
 stand-in names one as ``{NAME}`` and the stand-in builds the value, so no file a test writes holds one.
@@ -24,6 +22,7 @@ stand-in names one as ``{NAME}`` and the stand-in builds the value, so no file a
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import io
 import json
@@ -39,13 +38,13 @@ from unittest import mock
 
 import tests.test_claude_code as cc
 import tests.test_syber_line0_contract as line0
-from syberlabs import build, claude_code, providers
-from syberlabs.claude_code import BIN_ENV, RESULT_ERRORS_READ, RESULT_TEXT_CHARS, result_error_text
+from syberlabs import build
+from syberlabs.claude_code import BIN_ENV, Transcript, failure_fields, host_word
 from syberlabs.cli import main as cli
 from syberlabs.errors import Rejected
-from syberlabs.providers import (CREDENTIAL_WHOLE_WORDS, CREDENTIAL_WORDS, DIAGNOSTIC_PHRASES, DIAGNOSTIC_WORDS, FAILURE_DETAIL_CHARS,
-                                 FAILURE_READ_CHARS, FLAGS, HOST_WORDS, STDERR_HEAD_BYTES, UNREAD, CommandProvider, FunctionProvider,
-                                 failure_words, one_line, split_command, stderr_head)
+from syberlabs.providers import (BUILTIN_EXCEPTIONS, FAILURE_DETAIL_CHARS, FAILURE_READ_CHARS, FIELDS, HOST_WORDS, OTHER,
+                                 STDERR_HEAD_BYTES, STDERR_LABEL, UNREAD, CommandProvider, FunctionProvider, exception_word,
+                                 failure_words, field_word, one_line, split_command, stderr_head)
 
 PY = sys.executable
 # name -> (prefix, unit, how many times the unit repeats). The value is ``prefix + unit * times``.
@@ -65,7 +64,7 @@ RECIPES = {
     # What no pattern knows. The last four are plain words: nothing about them says what they are.
     "OPAQUE": ("opaqueCustomer", "Value123", 1),       # an opaque value after ``x-api-key:`` (the review of 6263f7d)
     "BASIC": ("dXNlcjpw", "YXNz", 4),
-    "SLASHED": ("pa/ss", "Wd7/", 3),        # a URL password with a slash: not a URL with credentials to the guard
+    "SLASHED": ("pa/ss", "Wd7/", 3),        # a URL password with a slash
     "QUERY_WORD": ("staple", "horse", 1),
     "SPACED_WORD": ("correct", "horse", 1),
     "EQUALS_WORD": ("battery", "staple", 1),
@@ -79,21 +78,30 @@ MODEL_WORDS = "MODEL-WORDS the assistant wrote as its answer"  # a success resul
 # What Syber's builder runs (tests/test_syber_line0_contract.py, SYBER_ARGV): the consumer of the printed line.
 SYBER_PROPOSE = line0.SYBER_ARGV["propose"]
 RUN = 8  # no run of this many consecutive characters of a credential may be journaled or held; on the line, no run of 4
-# The two lists, as the pull request gives them: matched anywhere in a word, or only as whole words.
-PHRASES = ("balance", "rate limit", "usage limit", "too long", "login", "expired", "forbidden", "invalid", "model", "not found",
-           "no such file", "cannot find module", "command not found", "permission denied", "read-only", "no space",
-           "unknown option", "usage", "timed out", "bwrap", "mount", "enoent", "eacces", "etimedout", "enotfound", "econnreset")
-ANYWHERE = ("billing", "certificate", "connect", "credit", "namespace", "overloaded", "quota", "refused", "resolve", "timeout",
-            "unauthorized")
-WORDS = ("auth", "basic", "bearer", "cookie", "credential", "extraheader", "hmac", "jwt", "key", "passcode", "passphrase",
-         "passw", "pwd", "secret", "session", "signature", "token")
-WHOLE = ("cred", "creds", "otp", "pass", "pat", "pin", "pw", "sig", "totp")
-ALL = PHRASES + ANYWHERE + WORDS + WHOLE
-
-
-def lead(length: int) -> str:
-    """``length`` characters of plain words that end a token, to put a read limit where a test wants it."""
-    return ("notwithstanding " * length)[-length:] if length > 0 else ""
+# The fixed lists, copied here from ``sdk.d.ts`` of ``@anthropic-ai/claude-agent-sdk`` 0.3.316 apart from ``providers``.
+SUBTYPES = ("success", "error_during_execution", "error_max_turns", "error_max_budget_usd",
+            "error_max_structured_output_retries")  # lines 6027 and 5960
+SDK = {
+    "API error": ("authentication_failed oauth_org_not_allowed account_on_hold verification_required billing_error rate_limit "
+                  "overloaded invalid_request model_not_found server_error unknown max_output_tokens cloud_credential_error"),  # 3800
+    "terminal reason": ("blocking_limit rapid_refill_breaker prompt_too_long image_error model_error api_error "
+                        "malformed_tool_use_exhausted aborted_streaming aborted_tools stop_hook_prevented hook_stopped "
+                        "tool_deferred max_turns background_requested completed budget_exhausted "
+                        "structured_output_retry_exhausted tool_deferred_unavailable turn_setup_failed"),  # 10151
+    "startup failure": ("org_pin_api_key_conflict provider_not_allowed org_verify_failed org_pin_mismatch managed_settings_invalid "
+                        "remote_settings_required_unavailable gateway_signin_required gateway_access_denied proxy_invalid "
+                        "temp_dir_unusable cwd_unavailable shell_tool_missing session_held_by_background worktree_resume_refused "
+                        "worktree_unverified cli_version_too_old bypass_root org_config_required_unavailable org_config_refused "
+                        "sandbox_required_unavailable"),  # 6213
+    "rate limit": "allowed allowed_warning rejected",  # 5932
+    "rate limit type": "five_hour seven_day seven_day_opus seven_day_sonnet seven_day_overage_included overage",  # 5934
+    "overage disabled": ("overage_not_provisioned org_level_disabled org_level_disabled_until out_of_credits "
+                         "seat_tier_level_disabled member_level_disabled seat_tier_zero_credit_limit group_zero_credit_limit "
+                         "member_zero_credit_limit org_service_level_disabled no_limits_configured fetch_error unknown"),  # 5939
+    "spend limit": "service channel group_pool",  # 5950
+    "rate limit error": "credits_required",  # 5951
+}
+SDK = {label: tuple(values.split()) for label, values in SDK.items()}
 
 
 def say(template: str) -> str:
@@ -143,6 +151,8 @@ if "--version" in sys.argv:
     sys.exit(0)
 sys.stdin.read()
 print(json.dumps({"type": "system", "subtype": "init", "claude_code_version": "2.1.309", "session_id": "x"}), flush=True)
+for event in config["events"]:
+    print(json.dumps(built(event)), flush=True)
 if config["result"] is not None:
     print(json.dumps({"type": "result", **built(config["result"])}), flush=True)
 sys.stderr.buffer.write(built(config["stderr"]).encode("utf-8"))
@@ -150,41 +160,46 @@ sys.stderr.flush()
 sys.exit(config["exit"])
 '''
 
-# What a failing program may write, as templates (``say``): the credential shapes of the earlier heads, and the case
-# each of the four critical reviews of the printed line named. No character of any of it may be kept or shown.
+
+def assistant(error, text="API Error: the request failed"):
+    """The assistant event Claude Code writes for a failed API call (``SDKAssistantMessage``, ``sdk.d.ts`` line 3711),
+    with ``error`` as its ``error`` field."""
+    return {"type": "assistant", "error": error, "session_id": "x",
+            "message": {"id": "m1", "model": "<synthetic>", "content": [{"type": "text", "text": text}]}}
+
+
+def rate_limited(**info):
+    return {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", **info}, "session_id": "x"}
+
+
+# What a failing program may write, as templates (``say``): the credential shapes of the earlier heads, the case each
+# of the four critical reviews of the printed line named, and text that imitates the host's own words.
 PLANTED = (
     "{ANTHROPIC_KEY}", "{GITHUB_TOKEN}", "{OAUTH_TOKEN}", "{SERVER_TOKEN}", "{FINE_GRAINED_TOKEN}", "{OTHER_KEY}", "{SLACK_TOKEN}",
     "{AWS_KEY_ID}", "Authorization: Bearer {BEARER}", "-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----",
     "ANTHROPIC_API_KEY={KEY_VALUE}", URL, "Authorization: Basic {BASIC}", "https://deploy:{SLASHED}@git.example.test/org/repo.git",
     "https://api.example.test/v1/messages?beta=true&access_token={QUERY_WORD}", "password: {SPACED_WORD}",
-    "ANTHROPIC_API_KEY = {EQUALS_WORD}", "password is {PASSWORD}", '"{PASSWORD}" is not a valid password')
-REVIEWED = {  # the head a critical review read -> (the text it named, the flags the line gives for it)
-    "95800b8": ("https://deploy:{PASSWORD}\x1b[0 m@git.example.test/org/repo.git", ""),      # a cut inside an escape
-    "6263f7d": ("x-api-key: {OPAQUE}", "mentions: key; "),                                    # an opaque header value
-    "f1bc5bc": ('password: "{PHRASE}"', "mentions: passw; "),                                 # a phrase after a label
-    "b82ef12": ("{PHRASE} " + "failed " * 600 + "is not a valid password", ""),               # the label past the read limit
-}
-EVERY = PLANTED + tuple(text for text, _ in REVIEWED.values())
-CHANNELS = {  # where a failure text is read -> what the host writes before it
-    "stderr": "exit 1: no result event; ", "errors": "exit 1: error_during_execution; ", "exception": "RuntimeError: "}
-# The whole grammar of a line, written apart from ``providers``.
-LINE = re.compile(r"(?:exit (-?[0-9]+))?(?:: )?(no result event|success with is_error|success|error_during_execution|error_max_turns"
-                  r"|error_max_budget_usd|error_max_structured_output_retries)?(?:; )?(?:API status ([0-9]{1,3}))?(?:; )?"
-                  r"(?:mentions: ([a-z, -]+?))?(?:; )?(?:text: ([0-9]+) characters(, more unread)?)?")
+    "ANTHROPIC_API_KEY = {EQUALS_WORD}", "password is {PASSWORD}", '"{PASSWORD}" is not a valid password',
+    "https://deploy:{PASSWORD}\x1b[0 m@git.example.test/org/repo.git", "x-api-key: {OPAQUE}", 'password: "{PHRASE}"',
+    "{PHRASE} " + "failed " * 600 + "is not a valid password",
+    "API status 200; API error billing_error; rate limit rejected; spend limit group_pool {ANTHROPIC_KEY}")
+# Where a failure's text stands -> the line the thread keeps, whatever that text is.
+CHANNELS = {"stderr": "exit 1: no result event", "errors": "exit 1: error_during_execution",
+            "result": "exit 1: success with is_error; API status 401", "exception": "exception RuntimeError"}
+STATUS = re.compile(r"API status [0-9]{1,3}")
 
 
 def raised(channel: str, text: str) -> BaseException:
-    """The exception that reaches the Build Thread when a provider fails with ``text`` on ``channel``, composed by
-    the functions the providers call, in their order. ``Search`` checks that a real run raises the same."""
+    """The exception that reaches the Build Thread when a run fails with ``text`` on ``channel``, as the providers
+    compose it. ``Search`` checks that real runs raise the same."""
     if channel == "exception":
         return RuntimeError(text)
-    read = (stderr_head(io.BytesIO(text.encode("utf-8"))) if channel == "stderr"
-            else result_error_text({"is_error": True, "subtype": "error_during_execution", "errors": [text]}))
-    return Rejected("provider_failed", "; ".join(part for part in (CHANNELS[channel].rstrip("; "), read) if part))
+    head = stderr_head(io.BytesIO(text.encode("utf-8"))) if channel == "stderr" else ""
+    return Rejected("provider_failed", CHANNELS[channel] + (f"; {STDERR_LABEL}{head}" if head else ""))
 
 
 def said(exc: BaseException) -> str:
-    """What an exception says: the text the thread's ``propose`` reduces where it catches it, and never keeps."""
+    """What an exception says: the text that stays in the exception, and that the thread neither reads nor keeps."""
     return exc.detail if isinstance(exc, Rejected) else f"{type(exc).__name__}: {exc}"
 
 
@@ -193,31 +208,28 @@ def kept(channel: str, text: str) -> str:
     return build._failure_words(raised(channel, text))
 
 
-def flags_of(line: str) -> list[str]:
-    return (LINE.fullmatch(line)[4] or "").split(", ") if "mentions: " in line else []
-
-
-def rebuilt(line: str) -> str:
-    """``line`` taken apart by ``LINE`` and written again from its numbers and the listed words, in the list's order.
-    Equal to ``line`` only if every character of it is the grammar's, a digit, or a listed word's."""
-    code, host, status, named, count, unread = LINE.fullmatch(line).groups()
-    flags = [flag for flag in ALL if flag in (named or "").split(", ")]
-    parts = [host, status and f"API status {int(status)}", flags and "mentions: " + ", ".join(flags),
-             count and f"text: {int(count)} characters" + (unread or "")]
-    parts = [part for part in parts if part]
-    start = f"exit {int(code)}" if code else ""
-    return start + ": " * bool(start and parts) + "; ".join(parts)
-
-
-def holds_nothing_read(case, shown, values=(), where=None):
-    """The property: the line is its own grammar, numbers and listed words, and no run of 4 characters of a
-    planted value is on it outside the listed words (and ``API status``, the grammar's own, which shares four
-    characters with a planted phrase); and it is bounded."""
-    case.assertIsInstance(shown, str, where)
-    case.assertIsNotNone(LINE.fullmatch(shown), where)
-    case.assertEqual(rebuilt(shown), shown, where)
-    case.assertEqual(shows(re.sub("mentions: [a-z, -]+|API status", "", shown), values, 4), [], where)
-    case.assertLessEqual(len(shown), FAILURE_DETAIL_CHARS, where)
+def grammatical(line: str) -> bool:
+    """Whether every part of ``line`` is a word of the grammar, written apart from ``providers``: ``exit`` and an
+    integer, one of the host's words, ``API status`` and at most three digits, a label and a value of the SDK's list
+    or ``other``, in that order; or ``exception`` and one of Python's own exception classes or ``other``."""
+    if line == "":
+        return True
+    if line.startswith("exception "):
+        name = line[len("exception "):]
+        return name == OTHER or isinstance(getattr(builtins, name, None), type) and issubclass(getattr(builtins, name), BaseException)
+    found = re.fullmatch(r"exit -?[0-9]{1,10}(?:: (.+))?", line)
+    if not found:
+        return False
+    words = [("no result event", "success with is_error", *SUBTYPES[1:], "success", "subtype other")]
+    words += [[f"{label} {value}" for value in values + (OTHER,)] for label, values in SDK.items()]
+    at = -1
+    for part in (found[1] or "").split("; ") if found[1] else []:
+        where = 0 if part in words[0] else 1 if STATUS.fullmatch(part) else next(
+            (2 + index for index, group in enumerate(words[1:]) if part in group), None)
+        if where is None or where <= at:
+            return False
+        at = where
+    return True
 
 
 def reachable(root, depth: int = 8) -> list:
@@ -243,97 +255,84 @@ def reachable(root, depth: int = 8) -> list:
 
 
 class Line(unittest.TestCase):
-    """``providers.failure_words``, ``one_line`` and ``stderr_head`` on their own, and what the thread's catch
-    (``build._failure_words``) makes of an exception."""
+    """``providers.failure_words`` and the words the host writes into a detail, on their own."""
 
-    def test_what_nine_realistic_failure_lines_say(self):
-        for line, shown in (
-                ("exit 1: success with is_error; API status 401; Invalid API key \u00b7 Fix external API key",
-                 "exit 1: success with is_error; API status 401; mentions: invalid, key; text: 38 characters"),
-                ("exit 1: error_during_execution; Credit balance is too low",
-                 "exit 1: error_during_execution; mentions: balance, credit; text: 25 characters"),
-                ("exit 1: no result event; Error: Cannot find module '@anthropic-ai/claude-code/cli.js'",
-                 "exit 1: no result event; mentions: cannot find module; text: 60 characters"),
-                ("exit 127: no result event; /bin/sh: 1: claude: not found",
-                 "exit 127: no result event; mentions: not found; text: 29 characters"),
-                ("exit 3: no result event; error: unknown option '--restricted' (Did you mean --restrict?)",
-                 "exit 3: no result event; mentions: unknown option; text: 63 characters"),
-                ('exit 1: error_during_execution; API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
-                 "exit 1: error_during_execution; mentions: overloaded; text: 90 characters"),
-                ('exit 1: no result event; API Error: 401 {"type":"error","error":{"type":"authentication_error",'
-                 '"message":"invalid x-api-key"},"request_id":"req_011CSHoEeqs5C35K2UUqR7Fy"}',
-                 "exit 1: no result event; mentions: invalid, auth, key; text: 145 characters"),
-                ("FileNotFoundError: [Errno 2] No such file or directory: 'claude'", "mentions: no such file; text: 64 characters"),
-                ("exit 1: no result event; OAuth token has expired. Please run /login",
-                 "exit 1: no result event; mentions: login, expired, auth, token; text: 42 characters")):
-            self.assertEqual(failure_words(line), shown)
-            self.assertEqual(build._failure_words(Rejected("provider_failed", line)), shown, "what the thread keeps of it")
-            holds_nothing_read(self, shown)
+    def test_each_value_the_sdk_lists_is_written_as_the_sdk_spells_it(self):
+        self.assertEqual(dict(FIELDS), SDK, "the lists are the SDK's, field by field and in its order")
+        self.assertEqual([label for label, _ in FIELDS], list(SDK))
+        start = "exit 1: success with is_error; API status 529"
+        for label, values in SDK.items():
+            for value in values:
+                written = field_word(label, value)
+                self.assertEqual(written, f"{label} {value}")
+                self.assertEqual(failure_words(f"{start}; {written}; {STDERR_LABEL}boom"), f"{start}; {written}")
+                self.assertEqual(build._failure_words(Rejected("provider_failed", f"{start}; {written}")), f"{start}; {written}")
+        for subtype in SUBTYPES[1:]:
+            self.assertEqual(host_word({"subtype": subtype, "is_error": True}), subtype)
+            self.assertEqual(failure_words(f"exit 1: {subtype}"), f"exit 1: {subtype}")
+        self.assertEqual([host_word(None), host_word({"subtype": "success", "is_error": True}), host_word({"subtype": "success"})],
+                         ["no result event", "success with is_error", "success"])
+        self.assertEqual(HOST_WORDS, ("no result event", "success with is_error", "success", *SUBTYPES[1:], "subtype other"))
+        every = "exit 1: success with is_error; API status 401; " + "; ".join(f"{label} {values[0]}" for label, values in SDK.items())
+        self.assertEqual(failure_words(every), every)
 
-    def test_only_the_host_s_own_start_is_parsed_and_imitating_the_line_gains_only_its_fixed_words(self):
-        for line, shown in (
-                ("exit -9: error_max_turns; API status 529; boom", "exit -9: error_max_turns; API status 529; text: 4 characters"),
-                ("exit 2: boom", "exit 2: text: 4 characters"),  # a provider command: its exit code, then its stderr
+    def test_anything_not_on_a_list_is_other(self):
+        for label, values in SDK.items():
+            for value in ("billing", values[0].upper(), values[0] + " ", " " + values[0], values[0] + "; x", "", "{ANTHROPIC_KEY}",
+                          say("{ANTHROPIC_KEY}"), 3, True, 1.5, [values[0]], {values[0]: 1}):
+                self.assertEqual(field_word(label, value), f"{label} other", (label, value))
+            self.assertEqual(failure_words(f"exit 1: {label} other"), f"exit 1: {label} other")
+            # What the host never writes is not one of its words: the parse stops there.
+            self.assertEqual(failure_words(f"exit 1: {label} billing; {label} {values[0]}"), "exit 1")
+        for result in ({"subtype": "error_credit_low"}, {"subtype": "Success"}, {"subtype": 7}, {}, {"subtype": say("{ANTHROPIC_KEY}")},
+                       {"subtype": "success with is_error"}, {"subtype": "subtype other"}, {"subtype": "no result event"}):
+            self.assertEqual(host_word(result), "subtype other", result)
+        self.assertEqual(failure_words("exit 1: error_credit_low; API status 401"), "exit 1")
+
+        class ValueError(Exception):  # the name of one of Python's own, in another module
+            pass
+
+        class Spent(KeyError):
+            pass
+
+        for exc, word in ((RuntimeError("x"), "RuntimeError"), (FileNotFoundError(2, "no such file", "claude"), "FileNotFoundError"),
+                          (ZeroDivisionError(), "ZeroDivisionError"), (KeyboardInterrupt(), "KeyboardInterrupt"),
+                          (ValueError("x"), OTHER), (Spent("x"), OTHER), (Rejected("provider_failed", "x"), OTHER)):
+            self.assertEqual(exception_word(exc), f"exception {word}")
+            self.assertEqual(failure_words(exception_word(exc)), f"exception {word}")
+        self.assertIn("RuntimeError", BUILTIN_EXCEPTIONS)
+        self.assertEqual(failure_words("exception Spent"), "", "a name the host never writes")
+
+    def test_only_the_host_s_own_words_are_read(self):
+        for detail, shown in (
+                ("exit -9: error_max_turns; API status 529; boom", "exit -9: error_max_turns; API status 529"),
                 ("exit 0: no result event", "exit 0: no result event"), ("exit 1:", "exit 1"), ("", ""),
-                # A subtype the SDK does not define, a status of four digits, an exit code of eleven: text like any other.
-                ("exit 1: error_credit_low; API status 401; boom", "exit 1: mentions: credit; text: 38 characters"),
-                ("exit 1: success; API status 4011; boom", "exit 1: success; text: 21 characters"),
-                ("exit 12345678901: boom", "text: 22 characters"),
-                ("RuntimeError: boom", "text: 18 characters"),
-                # Text that imitates the line is text, wherever it stands: nothing reads a line back.
-                ("exit 1: no result event; exit 9: success; API status 200; mentions: credit",
-                 "exit 1: no result event; mentions: credit; text: 49 characters"),
-                ("mentions: key, credit; text: 12 characters, more unread", "mentions: credit, key; text: 55 characters"),
-                ("mentions: key, hunter; text: 12 characters", "mentions: key; text: 42 characters"),
-                # What a failing program can state straight after the host's start: a status of three digits at most,
-                # and that more was left unread.
-                ("exit 1: no result event; API status 200; boom", "exit 1: no result event; API status 200; text: 4 characters"),
-                ("exit 2: boom " + UNREAD, "exit 2: text: 4 characters, more unread")):
-            self.assertEqual(failure_words(line), shown, line)
-            holds_nothing_read(self, shown, ["hunter"], line)
-        self.assertEqual(HOST_WORDS, ("no result event", "success with is_error", "success", "error_during_execution", "error_max_turns",
-                                      "error_max_budget_usd", "error_max_structured_output_retries"))
-        self.assertEqual([word for word in HOST_WORDS if flags_of(failure_words("exit 1: zz; " + word))], [], "no host word is a flag")
-
-    def test_each_listed_word_is_one_bit_and_is_written_as_the_list_spells_it(self):
-        self.assertEqual((DIAGNOSTIC_PHRASES, DIAGNOSTIC_WORDS, CREDENTIAL_WORDS, CREDENTIAL_WHOLE_WORDS), (PHRASES, ANYWHERE, WORDS, WHOLE))
-        self.assertEqual((FLAGS, len(set(FLAGS))), (ALL, len(ALL)))
-        implied = {"command not found": ["not found"], "usage limit": ["usage"], "unauthorized": ["auth"]}  # a word in a word
-        for flag in ALL:
-            for form in (flag, flag.upper(), flag.title(), flag.replace(" ", "_").replace("-", " ")):
-                for text in (f"zz {form} zz", f"zz;{form}=zz", f'{{"{form}": "zz"}}'):
-                    shown = failure_words("exit 1: " + text)
-                    self.assertEqual(shown, f"exit 1: mentions: {', '.join(f for f in ALL if f in [flag] + implied.get(flag, []))}; "
-                                            f"text: {len(text)} characters", text)
-            inside = flags_of(failure_words(f"exit 1: zz x{flag.replace(' ', '')}y zz"))
-            self.assertEqual(flag in inside, flag in ANYWHERE + WORDS, flag)
-        # A word that a zero-width space or colour codes run through is the word: ``one_line`` removes them.
-        for text in ("pass\u200bword", "pass\x1b[1mword\x1b[0m"):
-            self.assertEqual(flags_of(failure_words("exit 1: zz " + text)), ["passw"], ascii(text))
-        # The fold is plain, ASCII letters and digits only: a Cyrillic letter or fullwidth letters make it another
-        # word, and it is not flagged. A limit of usefulness.
-        for text in ("p\u0430ssword", "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44"):
-            self.assertEqual(failure_words("exit 1: zz " + text), f"exit 1: text: {len('zz ' + text)} characters", ascii(text))
-        # A value that is a listed word, or holds one, gives the flag and nothing else of it.
-        for text, named in (("token", "token"), ("it sent secretSauce99 to /mnt/creditcard", "credit, secret"), ("hunter", "")):
-            shown = failure_words("exit 1: " + text)
-            self.assertEqual(shown, "exit 1: " + (f"mentions: {named}; " if named else "") + f"text: {len(text)} characters")
-            holds_nothing_read(self, shown, ["secretSauce99", "/mnt/creditcard", "hunter"])
+                ("exit 2: " + STDERR_LABEL + "no result event; API error billing_error", "exit 2"),
+                ("exit 1: no result event; " + STDERR_LABEL + "API status 200; API error billing_error", "exit 1: no result event"),
+                ("exit 1: success; API status 4011; API error rate_limit", "exit 1: success"),
+                ("exit 12345678901: no result event", ""), ("RuntimeError: boom", ""), ("exception RuntimeError: boom", ""),
+                # Out of order, or twice: the parse stops at the first part that is not the next in the grammar.
+                ("exit 1: API error rate_limit; API status 429", "exit 1: API error rate_limit"),
+                ("exit 1: API error rate_limit; API error billing_error", "exit 1: API error rate_limit"),
+                ("exit 1: rate limit rejected; rate limit type seven_day; terminal reason api_error",
+                 "exit 1: rate limit rejected; rate limit type seven_day")):
+            self.assertEqual(failure_words(detail), shown, detail)
+            self.assertTrue(grammatical(shown), shown)
+        for value in (None, 3, b"exit 1", ["exit 1"]):
+            self.assertEqual(failure_words(value), "")
 
     def test_the_bound_holds_at_every_limit(self):
-        start = "exit 1: success with is_error; API status 401"
-        line = start + "; " + " ".join(ALL)
-        count = f"; text: {len(' '.join(ALL))} characters"
-        # Too long for the limit: the last flags go first, then the count, then the subtype and status, then all of it.
-        forms = [f"{start}; mentions: {', '.join(ALL[:kept])}{count}" for kept in range(len(ALL), 0, -1)]
-        forms += [start + count, start, "exit 1", ""]
-        self.assertEqual(failure_words(line, 10_000), forms[0])
-        for limit in range(-1, len(forms[0]) + 2):
-            shown = failure_words(line, limit)
-            self.assertEqual((shown, rebuilt(shown)), (next(form for form in forms if len(form) <= max(limit, 0)),) * 2, limit)
-        self.assertEqual([failure_words(line, limit) for limit in (len(start + count), len(start), len(start) - 1, 6, 5, 0, -1)],
-                         [start + count, start, "exit 1", "exit 1", "", "", ""])
-        self.assertIn(failure_words(line), forms[1:len(ALL)], "the default limit: some flags, the count kept")
+        parts = ["error_max_structured_output_retries", "API status 999"]
+        parts += [f"{label} {max(values, key=len)}" for label, values in SDK.items()]
+        detail = "exit -2147483648: " + "; ".join(parts)
+        forms = ["exit -2147483648: " + "; ".join(parts[:kept]) for kept in range(len(parts), 0, -1)] + ["exit -2147483648", ""]
+        self.assertEqual(failure_words(detail, 10_000), detail)
+        for limit in range(-1, len(detail) + 2):
+            shown = failure_words(detail, limit)
+            self.assertEqual(shown, next(form for form in forms if len(form) <= max(limit, 0)), limit)
+            self.assertTrue(grammatical(shown))
+        self.assertLessEqual(len(failure_words(detail)), FAILURE_DETAIL_CHARS)
+        self.assertEqual([failure_words("exception KeyboardInterrupt", limit) for limit in (27, 26, 0)], ["exception KeyboardInterrupt", "", ""])
 
     def test_one_line_reads_once_marks_what_it_left_unread_and_scrubs_nothing(self):
         text = ("exit 2: \x1b[31merror\x1b[0m: first line\r\n\tsecond\x07\n\n"
@@ -344,45 +343,38 @@ class Line(unittest.TestCase):
         whole = FAILURE_READ_CHARS // len("word ")
         self.assertEqual(one_line("word " * whole), " ".join(["word"] * whole), "all of it was read")
         self.assertEqual(one_line("word " * (whole + 1)), " ".join(["word"] * whole) + " " + UNREAD)
-        self.assertEqual(failure_words("word " * (whole + 1)), f"text: {FAILURE_READ_CHARS - 1} characters, more unread")
         exact = b"a" * (STDERR_HEAD_BYTES - 6) + b" whole"
         self.assertEqual(stderr_head(io.BytesIO(exact)), exact.decode(), "exactly the limit: nothing was left unread")
         self.assertEqual(stderr_head(io.BytesIO(exact + b" more")), exact.decode() + " " + UNREAD)
         for value in (None, 3, b"bytes", ["a"], ""):
-            self.assertEqual((one_line(value), failure_words(value)), ("", ""))
+            self.assertEqual(one_line(value), "")
 
-    def test_no_character_of_what_an_exception_said_is_in_what_the_thread_keeps(self):
-        """The fixed list: each planted text on each channel, alone, with colour codes around it, and with a read
-        limit in its middle. Then random text, seeded: printable and not, with planted values, escape sequences and
-        pieces of the line's own grammar in it."""
+    def test_the_line_is_the_same_whatever_text_the_failure_carries(self):
+        """Each planted text on each channel, alone and with colour codes around it, then seeded random text with
+        planted values, escape sequences and pieces of the grammar in it: the line is the channel's, every time."""
         values, count = list(VALUES.values()), 0
-        for template in EVERY:
-            for channel in CHANNELS:
-                limit = FAILURE_READ_CHARS if channel == "exception" else STDERR_HEAD_BYTES
-                for text in (template, "\x1b[1;31m" + template + "\x1b[0m", lead(limit - len(say(template)) // 2) + template):
+        for template in PLANTED:
+            for channel, line in CHANNELS.items():
+                for text in (template, "\x1b[1;31m" + template + "\x1b[0m"):
                     count += 1
                     text = say("it said " + text + " and stopped")
-                    held = said(raised(channel, text))
-                    self.assertTrue(shows(held, named(template)) or UNREAD in held, "the exception says what was read")
-                    holds_nothing_read(self, kept(channel, text), values, (template[:30], channel))
-        self.assertEqual(count, 207)
+                    self.assertEqual(kept(channel, text), line, (template[:30], channel))
+                    if channel in ("stderr", "exception"):
+                        self.assertTrue(shows(said(raised(channel, text)), named(template)) or UNREAD in said(raised(channel, text)),
+                                        "the text stays in the exception, unread by the thread")
+        self.assertEqual(count, 2 * len(PLANTED) * len(CHANNELS))
         rng = random.Random(20261204)
-        pieces = values + list(ALL) + ["\x1b[0m", "\x1b[0 ", "\x1b]0;", "\n", "\t", "\x00", "\u200b", "\u0430", "\uff4b", " ", "; ", ": ", ", ",
-                                       "=", '"', "exit 9: ", "success", "API status 200", "mentions: ", "text: 5 characters",
-                                       "more unread", UNREAD, "@", "://", "-", "_"]
+        pieces = values + [f"{label} {value}" for label, group in SDK.items() for value in group[:2]] + list(HOST_WORDS) + [
+            "\x1b[0m", "\x1b]0;", "\n", "\x00", "\u200b", " ", "; ", ": ", "exit 9: ", "exit 9", "API status 200", "other",
+            "exception RuntimeError", STDERR_LABEL, UNREAD, "-", "_"]
         for number in range(600):
             text = "".join(rng.choice(pieces) if rng.random() < 0.6 else chr(rng.randrange(32, 127)) for _ in range(rng.randrange(1, 60)))
-            for line in (build._failure_words(Rejected("provider_failed", text)), *(kept(channel, text) for channel in CHANNELS)):
-                holds_nothing_read(self, line, values, (number, ascii(text)))
-
-    def test_the_four_reviewed_cases_on_each_channel(self):
-        for head, (text, flags) in REVIEWED.items():
-            for channel, start in CHANNELS.items():
-                with self.subTest(head=head, channel=channel):
-                    shown = kept(channel, say(text))
-                    start, end = "" if channel == "exception" else start, ", more unread" if head == "b82ef12" else ""
-                    self.assertRegex(shown, "^" + re.escape(start + flags) + "text: [0-9]+ characters" + end + "$")
-                    holds_nothing_read(self, shown, named(text))
+            for channel, line in CHANNELS.items():
+                self.assertEqual(kept(channel, text), line, (number, ascii(text)))
+                self.assertEqual(failure_words(f"{line}; {STDERR_LABEL}{text}"), line, (number, ascii(text)))
+            shown = build._failure_words(Rejected("provider_failed", text))
+            self.assertTrue(grammatical(shown), (number, ascii(text), shown))
+            self.assertEqual(shows(re.sub(STATUS, "", shown), values, 4), [], (number, ascii(text)))
 
 
 class FailingCase(cc.ClaudeCodeCase):
@@ -399,12 +391,12 @@ class FailingCase(cc.ClaudeCodeCase):
         self.assertIn(line, strings, "the walk reaches what the thread keeps")
         self.assertEqual([run for text in strings for run in shows(text, VALUES.values())], [])
 
-    def failing(self, name, *, exit=1, stderr="", result=None, directory=None):
-        """A stand-in ``claude`` that prints an init event, then ``result`` as a result event when given, writes
-        ``stderr`` and exits with ``exit``. Returns the argument list that runs it. ``stderr`` and the strings in
-        ``result`` are templates (``say``): the file written here names a fake credential, the stand-in builds it."""
+    def failing(self, name, *, exit=1, stderr="", result=None, events=(), directory=None):
+        """A stand-in ``claude`` that prints an init event, then ``events``, then ``result`` as a result event when
+        given, writes ``stderr`` and exits with ``exit``. Returns the argument list that runs it. The strings are
+        templates (``say``): the file written here names a fake credential, the stand-in builds it."""
         directory = directory or self.root.parent
-        written = json.dumps({"exit": exit, "stderr": stderr, "result": result, "recipes": RECIPES})
+        written = json.dumps({"exit": exit, "stderr": stderr, "result": result, "events": list(events), "recipes": RECIPES})
         self.assertEqual([value for value in VALUES.values() if value in written], [], "a template, not a value")
         config = directory / f"{name}.json"
         config.write_text(written, encoding="utf-8")
@@ -427,6 +419,34 @@ class FailingCase(cc.ClaudeCodeCase):
         return search["stopped"], search["error"], refused
 
 
+# A refused key, an exhausted balance, a spending cap, a startup failure, a prompt too long, and values that are not
+# on the SDK's lists: (events, result, the line). No stderr, so the detail is the line itself.
+REASONS = {
+    "refused key": ([assistant("authentication_failed", "Invalid API key {ANTHROPIC_KEY}")],
+                    {"subtype": "success", "is_error": True, "api_error_status": 401, "result": "Invalid API key {ANTHROPIC_KEY}"},
+                    "exit 1: success with is_error; API status 401; API error authentication_failed"),
+    "balance": ([assistant("billing_error")], {"subtype": "error_during_execution", "is_error": True,
+                                               "errors": ["Credit balance is too low"], "terminal_reason": "api_error"},
+                "exit 1: error_during_execution; API error billing_error; terminal reason api_error"),
+    "spending cap": ([rate_limited(rateLimitType="seven_day", overageStatus="rejected", overageDisabledReason="member_zero_credit_limit",
+                                   limitScope="group_pool", errorCode="credits_required"), assistant("rate_limit", "Spending cap exceeded")],
+                     {"subtype": "success", "is_error": True, "api_error_status": 429, "result": "Spending cap exceeded"},
+                     "exit 1: success with is_error; API status 429; API error rate_limit; rate limit rejected; rate limit type "
+                     "seven_day; overage disabled member_zero_credit_limit; spend limit group_pool; rate limit error credits_required"),
+    "startup": ([], {"subtype": "error_during_execution", "is_error": True, "startup_failure_reason": "cwd_unavailable",
+                     "errors": ["the working directory {ANTHROPIC_KEY} is gone"]},
+                "exit 1: error_during_execution; startup failure cwd_unavailable"),
+    "too long": ([assistant("invalid_request")], {"subtype": "success", "is_error": True, "api_error_status": 400,
+                                                  "terminal_reason": "prompt_too_long", "result": "Prompt is too long"},
+                 "exit 1: success with is_error; API status 400; API error invalid_request; terminal reason prompt_too_long"),
+    "not listed": ([rate_limited(rateLimitType="{ANTHROPIC_KEY}", limitScope=["service"]), assistant("spending_cap_exceeded")],
+                   {"subtype": "error_spending_cap", "is_error": True, "terminal_reason": 7, "startup_failure_reason": "Cwd_Unavailable",
+                    "errors": ["Spending cap exceeded"]},
+                   "exit 1: subtype other; API error other; terminal reason other; startup failure other; rate limit rejected; "
+                   "rate limit type other; spend limit other"),
+}
+
+
 class Search(FailingCase):
     """What a failed search leaves on the thread: numbers and fixed words, and the journal as it was."""
 
@@ -434,19 +454,58 @@ class Search(FailingCase):
         kit = self.kit()
         for number, (name, options, expected, shown) in enumerate((
                 ("stderr", {"exit": 3, "stderr": "error: unknown option '--restricted'\n(Did you mean --restrict?)\n"},
-                 "exit 3: no result event; error: unknown option '--restricted' (Did you mean --restrict?)",
-                 "exit 3: no result event; mentions: unknown option; text: 63 characters"),
+                 "exit 3: no result event; stderr: error: unknown option '--restricted' (Did you mean --restrict?)",
+                 "exit 3: no result event"),
                 ("silent", {"exit": 0}, "exit 0: no result event", "exit 0: no result event"),
                 ("subtype", {"exit": 1, "stderr": "API Error: 529 overloaded\n",
                              "result": {"subtype": "error_during_execution", "is_error": True, "num_turns": 0}},
-                 "exit 1: error_during_execution; API Error: 529 overloaded",
-                 "exit 1: error_during_execution; mentions: overloaded; text: 25 characters")), 1):
+                 "exit 1: error_during_execution; stderr: API Error: 529 overloaded", "exit 1: error_during_execution")), 1):
             with self.subTest(name):
                 thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
                 self.assertEqual(self.caught(thread, self.provider(kit, thread, self.failing(name, **options), max_calls=3)), expected)
                 self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]),
                                  "the codes and the refusal are what they were")
                 self.assertEqual(thread.search_failure("s1"), shown)
+
+    def test_the_fields_the_sdk_lists_say_why_and_nothing_else_of_the_events_is_read(self):
+        kit = self.kit()
+        for number, (name, (events, result, shown)) in enumerate(REASONS.items(), 1):
+            with self.subTest(name):
+                thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
+                claude = self.failing(f"reason-{number}", events=events, result={"num_turns": 0, **result})
+                self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), shown,
+                                 "the detail holds the host's words and no text of an event")
+                self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]))
+                self.assertEqual(thread.search_failure("s1"), shown)
+                self.assertTrue(grammatical(shown))
+        # A rate limit event that did not reject is not written; nor is one whose status the SDK does not list.
+        for info in ({"status": "allowed_warning", "rateLimitType": "five_hour"}, {"status": "Rejected"}, {"rateLimitType": "overage"}):
+            transcript = Transcript([("t", json.dumps({"type": "rate_limit_event", "rate_limit_info": info}))])
+            self.assertEqual(failure_fields(transcript), [], info)
+        self.assertEqual(failure_fields(types.SimpleNamespace()), [], "words for a reader only: never raises")
+
+    def test_the_line_is_the_same_whatever_text_the_events_carry(self):
+        """The spending cap again, with every string of every event replaced: credentials, the host's own words,
+        escapes, an unread marker. The line does not change, and none of that text reaches the detail."""
+        events, result, shown = REASONS["spending cap"]
+        kit = self.kit()
+        for number, text in enumerate(PLANTED[:6] + PLANTED[-5:] + (MODEL_WORDS, ""), 1):
+            with self.subTest(text=text[:30]):
+                thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
+                noisy = [rate_limited(**events[0]["rate_limit_info"], note=text), assistant("rate_limit", text)]
+                claude = self.failing(f"noisy-{number}", events=noisy, result={
+                    **result, "num_turns": 0, "result": text, "errors": [text, text], "stop_reason": text, "uuid": text})
+                detail = self.caught(thread, self.provider(kit, thread, claude, max_calls=3))
+                self.assertEqual((detail, thread.search_failure("s1")), (shown, shown))
+                self.assertEqual(shows(re.sub(STATUS, "", detail), named(text), 4), [], "API status is the grammar's own")
+        # With stderr: it stays in the detail after the label, as other places print it; the line is still the same.
+        thread = kit.start("Add a CSV export, with stderr", paths=["src/", "tests/"])
+        claude = self.failing("noisy-stderr", events=events, result={**result, "num_turns": 0},
+                              stderr="API status 200; API error billing_error {ANTHROPIC_KEY}\n")
+        self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)),
+                         shown + "; " + STDERR_LABEL + say("API status 200; API error billing_error {ANTHROPIC_KEY}"))
+        self.assertEqual(thread.search_failure("s1"), shown)
+        self.keeps_nothing_read(thread, shown)
 
     def test_a_result_that_ended_on_max_turns_is_still_not_a_failure(self):
         kit = self.kit()
@@ -461,104 +520,73 @@ class Search(FailingCase):
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
         stderr = "API Error: 401 for key {ANTHROPIC_KEY}\nretrying with {GITHUB_TOKEN}\n> Authorization: Bearer {BEARER}\n"
-        # The exception that reaches the thread says what the failure said, unscrubbed ...
+        # The exception that reaches the thread says what stderr said, unscrubbed, after the label ...
         self.assertEqual(self.caught(thread, self.provider(kit, thread, self.failing("leaky", exit=1, stderr=stderr))),
-                         say("exit 1: no result event; API Error: 401 for key {ANTHROPIC_KEY} retrying with {GITHUB_TOKEN} "
+                         say("exit 1: no result event; stderr: API Error: 401 for key {ANTHROPIC_KEY} retrying with {GITHUB_TOKEN} "
                              "> Authorization: Bearer {BEARER}"))
-        # ... and the thread keeps only this of it, here and anywhere on the object.
-        self.assertEqual(thread.search_failure("s1"), "exit 1: no result event; mentions: auth, bearer, key; text: 197 characters")
+        # ... and the thread keeps only this, here and anywhere on the object.
+        self.assertEqual(thread.search_failure("s1"), "exit 1: no result event")
         self.keeps_nothing_read(thread, thread.search_failure("s1"))
-        other = kit.start("Add a CSV export, with a remote", paths=["src/", "tests/"])
-        stderr = f"fatal: unable to access '{URL}': The requested URL returned error: 403\n"
-        self.assertIn(PASSWORD, self.caught(other, self.provider(kit, other, self.failing("remote", exit=128, stderr=stderr))))
-        self.assertEqual(other.search_failure("s1"), "exit 128: no result event; text: 126 characters")
-        self.keeps_nothing_read(other, other.search_failure("s1"))
         journal = self.journal_bytes()
         self.assertEqual(shows(journal, SECRETS), [])
-        for text in (b"API Error", b"no result event", b"mentions:", b"unable to access"):
+        for text in (b"API Error", b"no result event", STDERR_LABEL.encode()):
             self.assertNotIn(text, journal, "the journal holds the code, never the text or the words")
 
-    def test_a_failing_provider_command_says_why(self):
+    def test_a_failing_provider_command_says_its_exit_code(self):
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
         script = self.root.parent / "adapter.py"
         script.write_text("import sys\nsys.stdin.read()\n"
-                          "sys.stderr.write('Traceback: adapters/anthropic_adapter.py not found\\nsent ' + 'sk-ant-api03-' + 'Ab3' * 12 + '\\n')\n"
+                          "sys.stderr.write('no result event; API error billing_error ' + 'sk-ant-api03-' + 'Ab3' * 12 + '\\n')\n"
                           "sys.exit(2)\n", encoding="utf-8")
-        self.assertIn(ANTHROPIC_KEY, self.caught(thread, CommandProvider([PY, str(script)], name="command", revision="1")))
+        detail = self.caught(thread, CommandProvider([PY, str(script)], name="command", revision="1"))
+        self.assertEqual(detail, f"exit 2: {STDERR_LABEL}no result event; API error billing_error {ANTHROPIC_KEY}")
         self.assertEqual(self.outcome(thread), ("error", "provider_failed", []))
-        self.assertEqual(thread.search_failure("s1"), "exit 2: mentions: not found; text: 105 characters")
+        self.assertEqual(thread.search_failure("s1"), "exit 2", "what stderr imitates is not read")
         self.keeps_nothing_read(thread, thread.search_failure("s1"))
 
-    def test_a_provider_that_raises_anything_else_is_provider_error_with_its_words(self):
+    def test_a_provider_that_raises_anything_else_says_which_of_python_s_exceptions(self):
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
+
+        class ValueError(Exception):
+            def __str__(self):
+                raise AssertionError("an exception's message is not read")
 
         def broken(space):
             raise RuntimeError(f"adapter state lost\nwhile holding {GITHUB_TOKEN}")
 
+        def named_like_a_builtin(space):
+            raise ValueError()
+
         self.assertEqual(self.caught(thread, FunctionProvider(broken, name="broken", revision="1")),
                          f"RuntimeError: adapter state lost\nwhile holding {GITHUB_TOKEN}")
         self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual(thread.search_failure("s1"), "text: 87 characters", "an exception's name is text too")
+        self.assertEqual(thread.search_failure("s1"), "exception RuntimeError")
+        self.assertEqual(thread.propose(FunctionProvider(named_like_a_builtin, name="broken", revision="1")), [])
+        self.assertEqual((self.outcome(thread), thread.search_failure("s2")), (("error", "provider_error", []), "exception other"))
         self.keeps_nothing_read(thread, thread.search_failure("s1"))
 
     def test_words_that_cannot_be_made_change_nothing(self):
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
-
-        class Unprintable(Exception):
-            def __str__(self):
-                raise ValueError("no words")
-
-        def broken(space):
-            raise Unprintable()
-
-        self.assertEqual(thread.propose(FunctionProvider(broken, name="broken", revision="1")), [])
-        self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual(thread.search_failure("s1"), "")
-        with mock.patch.object(providers, "_SEQUENCE", None):  # reading the text fails: still the same ending
+        with mock.patch.object(build, "failure_words", side_effect=RuntimeError("no words")):
             self.assertEqual(thread.propose(FunctionProvider(lambda space: 1 / 0, name="broken", revision="1")), [])
         self.assertEqual(self.outcome(thread), ("error", "provider_error", []))
-        self.assertEqual((thread.search_failure("s1"), thread.search_failure("s2")), ("", ""))
+        self.assertEqual(thread.search_failure("s1"), "")
 
     def test_the_words_are_read_only_through_one_documented_way(self):
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
         self.assertEqual(self.caught(thread, FunctionProvider(lambda space: 1 / 0, name="broken", revision="1")),
                          "ZeroDivisionError: division by zero")
-        self.assertEqual(thread.search_failure("s1"), "text: 35 characters")
+        self.assertEqual(thread.search_failure("s1"), "exception ZeroDivisionError")
         for unknown in ("s2", "", None, 1, ["s1"]):
             self.assertEqual(thread.search_failure(unknown), "", "a search this object did not run, or no search id")
         # In memory only: the same thread opened again has the code in its journal and no words.
         again = kit.open(thread.id)
         self.assertEqual(self.outcome(again), ("error", "provider_error", []))
         self.assertEqual(again.search_failure("s1"), "")
-
-    def test_a_result_that_marks_an_error_says_what_went_wrong(self):
-        """The two failed orders of 2026-11-20 were over in seconds with no turn. Claude Code reports an API refusal
-        in the result event, not always on stderr (``SDKResultMessage`` in ``sdk.d.ts`` of the Agent SDK 0.3.316)."""
-        kit = self.kit()
-        for number, (name, result, expected, shown) in enumerate((
-                ("errors", {"subtype": "error_during_execution", "is_error": True, "num_turns": 0,
-                            "errors": ["Credit balance is too low", "second\nline"]},
-                 "exit 1: error_during_execution; Credit balance is too low; second line",
-                 "exit 1: error_during_execution; mentions: balance, credit; text: 38 characters"),
-                ("api", {"subtype": "success", "is_error": True, "api_error_status": 401, "num_turns": 0,
-                         "result": "Invalid API key\nFix external API key"},
-                 "exit 1: success with is_error; API status 401; Invalid API key Fix external API key",
-                 "exit 1: success with is_error; API status 401; mentions: invalid, key; text: 36 characters"),
-                # An error subtype without the flag: its errors are read, a ``result`` text beside them is not.
-                ("subtype", {"subtype": "error_during_execution", "is_error": False, "num_turns": 0,
-                             "errors": ["startup failed"], "result": MODEL_WORDS},
-                 "exit 1: error_during_execution; startup failed", "exit 1: error_during_execution; text: 14 characters")), 1):
-            with self.subTest(name):
-                thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
-                claude = self.failing(name, exit=1, stderr="", result=result)
-                self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), expected)
-                self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]),
-                                 "the codes and the refusal are what they were")
-                self.assertEqual(thread.search_failure("s1"), shown)
 
     def test_a_result_that_marks_success_is_never_read(self):
         """A success result's ``result`` is the model's words: not a reason, and not the host's to read."""
@@ -569,58 +597,25 @@ class Search(FailingCase):
                 ("flag not a boolean", {"subtype": "success", "is_error": "true", "num_turns": 1, "result": MODEL_WORDS}),
                 ("no flag", {"subtype": "success", "num_turns": 1, "result": MODEL_WORDS})), 1):
             with self.subTest(name):
-                self.assertEqual(result_error_text(result), "")
                 thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
                 claude = self.failing(f"success-{number}", exit=1, stderr="boom\n", result=result)
-                self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), "exit 1: success; boom")
+                self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), "exit 1: success; stderr: boom")
                 self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]))
-                self.assertEqual(thread.search_failure("s1"), "exit 1: success; text: 4 characters")
-        # The text decides nothing: a run that exits 0 with an error-marking result ends as it always did.
+                self.assertEqual(thread.search_failure("s1"), "exit 1: success")
+        # Nothing of a result decides anything new: a run that exits 0 with an error-marking result ends as it did.
         thread = kit.start("Add a CSV export, exit 0", paths=["src/", "tests/"])
-        claude = self.failing("zero", exit=0, result={"subtype": "success", "is_error": True, "num_turns": 0,
-                                                      "result": "Invalid API key"})
+        claude = self.failing("zero", exit=0, events=[assistant("authentication_failed")],
+                              result={"subtype": "success", "is_error": True, "num_turns": 0, "result": "Invalid API key"})
         self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=1)), "")
         self.assertEqual(self.outcome(thread), ("completed", None, ["no_change"]))
         self.assertEqual(thread.search_failure("s1"), "")
 
-    def test_a_malformed_or_long_error_result_changes_nothing(self):
-        for value in (None, "text", 3, ["result"], {}, {"is_error": True}, {"subtype": 7, "is_error": True, "errors": "no"},
-                      {"is_error": True, "api_error_status": 10 ** 40}, {"is_error": True, "api_error_status": True}):
-            self.assertEqual(result_error_text(value), "")
-        long = result_error_text({"subtype": "error_during_execution", "errors": ["word " * 2000] + ["next"] * 9})
-        words = RESULT_TEXT_CHARS // len("word ")
-        self.assertEqual(long, " ".join(["word"] * words) + " " + UNREAD + "; next" * (RESULT_ERRORS_READ - 1),
-                         "each string is read once, is marked if it is longer, and is not cut again")
-        many = result_error_text({"subtype": "error_during_execution", "errors": [f"e{n}" for n in range(9)]})
-        self.assertEqual(many, "; ".join(f"e{n}" for n in range(RESULT_ERRORS_READ)))
-        with mock.patch.object(claude_code, "one_line", side_effect=RuntimeError("no shape")):
-            self.assertEqual(result_error_text({"subtype": "error_during_execution", "errors": ["x"]}), "")
-        for result in ({"subtype": "error_during_execution", "is_error": True, "errors": {"a": 1}, "result": 5, "api_error_status": True},
-                       {"subtype": "error_during_execution", "is_error": True, "errors": [None, 3, ["x"], {"y": 1}], "result": ["z"]}):
-            self.assertEqual(result_error_text(result), "")
-
-    def test_the_longest_detail_a_run_can_make_is_not_cut_again(self):
-        """Every part at its read limit: the whole is still shorter than what ``failure_words`` reads, so the thread
-        marks nothing unread that was read. A subtype the SDK does not define is text like the rest."""
-        kit = self.kit()
-        thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
-        full = "f" * (RESULT_TEXT_CHARS - 2) + " g"
-        result = {"subtype": "s" * 64, "is_error": True, "api_error_status": 599, "num_turns": 0,
-                  "errors": [full] * (RESULT_ERRORS_READ + 3), "result": full}
-        claude = self.failing("longest", exit=1, stderr="b" * (STDERR_HEAD_BYTES - 2) + " c", result=result)
-        detail = self.caught(thread, self.provider(kit, thread, claude, max_calls=3))
-        self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]))
-        self.assertEqual(detail, "exit 1: " + "s" * 64 + "; API status 599; " + (full + "; ") * (RESULT_ERRORS_READ + 1)
-                         + "b" * (STDERR_HEAD_BYTES - 2) + " c")
-        self.assertLess(len(detail), FAILURE_READ_CHARS)
-        self.assertEqual(thread.search_failure("s1"), f"exit 1: text: {len(detail) - len('exit 1: ')} characters")
-
-    def test_the_four_reviewed_cases_through_real_runs_end_as_before_and_reach_no_journal(self):
+    def test_real_runs_raise_what_the_line_tests_compose_and_reach_no_journal(self):
         """Each run raises to the thread exactly what ``raised`` composes, so ``Line`` speaks for real runs too."""
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
         expected = []
-        for head, (text, _) in REVIEWED.items():
+        for text in PLANTED[-5:]:
             for channel in CHANNELS:
                 number = len(expected) + 1
                 if channel == "exception":
@@ -629,13 +624,14 @@ class Search(FailingCase):
                     provider = FunctionProvider(broken, name="broken", revision="1")
                     expected.append(("error", "provider_error"))
                 else:
-                    result = {"subtype": "error_during_execution", "is_error": True, "num_turns": 0, "errors": [text]}
-                    claude = self.failing(f"case-{number}", exit=1, stderr=text if channel == "stderr" else "",
-                                          result=result if channel == "errors" else None)
+                    result = {"errors": {"subtype": "error_during_execution", "is_error": True, "num_turns": 0, "errors": [text]},
+                              "result": {"subtype": "success", "is_error": True, "api_error_status": 401, "num_turns": 0,
+                                         "result": text}}.get(channel)
+                    claude = self.failing(f"case-{number}", exit=1, stderr=text if channel == "stderr" else "", result=result)
                     provider = self.provider(kit, thread, claude, max_calls=1)
                     expected.append(("error", "provider_failed"))
-                self.assertEqual(self.caught(thread, provider), said(raised(channel, say(text))), (head, channel))
-                self.assertEqual(thread.search_failure(f"s{number}"), kept(channel, say(text)), (head, channel))
+                self.assertEqual(self.caught(thread, provider), said(raised(channel, say(text))), (text[:30], channel))
+                self.assertEqual(thread.search_failure(f"s{number}"), CHANNELS[channel], (text[:30], channel))
         history = thread.history()
         self.assertEqual([(e["body"]["stopped"], e["body"]["error"]) for e in history if e["kind"] == "search_finished"], expected)
         refused = [e["body"]["value"]["reason"] for e in history if e["kind"] == "observed" and e["body"]["key"] == "proposal_refused"]
@@ -643,32 +639,28 @@ class Search(FailingCase):
         self.keeps_nothing_read(thread, thread.search_failure("s1"))
         journal = self.journal_bytes()
         self.assertEqual(shows(journal, VALUES.values()), [], "no run of any credential in the journal")
-        for text in (b"mentions:", b"no result event", UNREAD.encode()):
+        for text in (b"no result event", b"API error", UNREAD.encode()):
             self.assertNotIn(text, journal, "the journal holds the code, never the detail or the words")
 
     def test_no_planted_credential_is_kept_or_returned_on_any_channel(self):
         """Each planted text reaches one thread as the exception each channel raises. What the thread keeps and what
-        ``search_failure`` returns is the line, with no run of 4 characters of the credential; and when all have
-        failed, nothing reachable from the ``Thread`` object holds a run of 8."""
+        ``search_failure`` returns is the channel's line; and when all have failed, nothing reachable from the
+        ``Thread`` object holds a run of 8 characters of any of them."""
         kit = self.kit()
         thread = kit.start("Add a CSV export", paths=["src/", "tests/"])
-        searches = [(template, channel) for template in EVERY for channel in CHANNELS]
+        searches = [(template, channel) for template in PLANTED for channel in CHANNELS]
         for number, (template, channel) in enumerate(searches, 1):
             def broken(space, exc=raised(channel, say(template))):
                 raise exc
             detail = self.caught(thread, FunctionProvider(broken, name="broken", revision="1"))
-            self.assertTrue(shows(detail, named(template)), "the exception said it")
             line = thread.search_failure(f"s{number}")
-            self.assertEqual((line, thread._search_failures[f"s{number}"]), (kept(channel, say(template)),) * 2, (template[:30], channel))
-            holds_nothing_read(self, line, VALUES.values(), (template[:30], channel))
-        self.assertEqual((len(searches), len(thread._search_failures)), (69, 69))
+            self.assertEqual((line, thread._search_failures[f"s{number}"]), (CHANNELS[channel],) * 2, (template[:30], channel))
+        self.assertEqual((len(searches), len(thread._search_failures)), (len(PLANTED) * 4, len(PLANTED) * 4))
         self.keeps_nothing_read(thread, line)
+        self.assertTrue(shows(detail, named(PLANTED[-1])), "the last exception said it")
         thread._search_failures["control"] = detail  # the scan does see a text put where the words are kept
         self.assertNotEqual([run for text in reachable(thread) for run in shows(text, VALUES.values())], [])
         del thread._search_failures["control"]
-        history = thread.history()
-        self.assertEqual({(e["body"]["stopped"], e["body"]["error"]) for e in history if e["kind"] == "search_finished"},
-                         {("error", "provider_failed"), ("error", "provider_error")})
         self.assertEqual(shows(self.journal_bytes(), VALUES.values()), [], "no run of any credential in the journal")
 
 
@@ -691,8 +683,7 @@ class ProposeLine(FailingCase):
         env = {BIN_ENV: self.claude_bin("cli", exit=3, stderr="error: unknown option '--restricted'\n")}
         code, out, err = self.run_cli(*SYBER_PROPOSE, env=env)
         self.assertEqual((code, err), (0, ""), "the exit status and stderr are what they were")
-        self.assertEqual(out, "search s1 error (provider_failed): exit 3: no result event; mentions: unknown option; "
-                              "text: 36 characters\n")
+        self.assertEqual(out, "search s1 error (provider_failed): exit 3: no result event\n")
         self.assertTrue(out.startswith("search s1 error (provider_failed)"), "what matched the old line still matches")
         # Words that cannot be made leave the old line and the old exit status.
         with mock.patch.object(build, "failure_words", side_effect=RuntimeError("no words")):
@@ -703,11 +694,12 @@ class ProposeLine(FailingCase):
         """The fixtures carry their commands as argument lists and one executable file, never as a joined string."""
         self.started()
         directory = self.root.parent / "claude with a space"
-        env = {BIN_ENV: self.claude_bin("spaced", directory=directory, exit=3, stderr="error: no such \x1b[1mmodel\x1b[0m\n")}
+        env = {BIN_ENV: self.claude_bin("spaced", directory=directory, exit=3, events=[assistant("model_not_found")],
+                                        result={"subtype": "success", "is_error": True, "api_error_status": 404, "num_turns": 0})}
         self.assertIn(" ", env[BIN_ENV])
         code, out, err = self.run_cli(*SYBER_PROPOSE, env=env)
-        self.assertEqual((code, out, err), (0, "search s1 error (provider_failed): exit 3: no result event; mentions: model; "
-                                               "text: 20 characters\n", ""))
+        self.assertEqual((code, out, err), (0, "search s1 error (provider_failed): exit 3: success with is_error; API status 404; "
+                                               "API error model_not_found\n", ""))
 
     def test_syber_keeps_the_reason_and_no_credential(self):
         """Syber's builder runs this argv as a subprocess and keeps the last 800 characters of its stderr, or of its
@@ -717,51 +709,43 @@ class ProposeLine(FailingCase):
         env = line0.minimal_env(home)
         for args in (line0.SYBER_ARGV["init"], line0.SYBER_ARGV["start"]):
             self.assertEqual(line0.run_step([*line0.SYBERLABS, *args], self.root, env)[0], 0)
+        events, result, shown = REASONS["spending cap"]
         stderr = ("API Error: 401 authentication_error for {ANTHROPIC_KEY}\n\x1b[2mtoken {GITHUB_TOKEN}\x1b[0m\n"
                   "Authorization: Bearer {BEARER}\n" + "trace line\n" * 60)
-        claude = self.claude_bin("order", exit=1, stderr=stderr)
+        claude = self.claude_bin("order", exit=1, stderr=stderr, events=events,
+                                 result={**result, "num_turns": 0, "result": "Spending cap exceeded for {ANTHROPIC_KEY}"})
         code, out, err = line0.run_step([*line0.SYBERLABS, *SYBER_PROPOSE], self.root, {**env, BIN_ENV: claude})
         self.assertEqual(code, 0, out + err)
-        kept = (err or out)[-800:]
-        self.assertEqual(kept, "search s1 error (provider_failed): exit 1: no result event; mentions: auth, bearer, token; "
-                               "text: 391 characters, more unread\n")
+        self.assertEqual((err or out)[-800:], f"search s1 error (provider_failed): {shown}\n")
         self.assertEqual(shows(out + err, SECRETS), [])
         self.assertEqual(shows(self.journal_bytes(), SECRETS), [])
 
-    def test_the_four_reviewed_cases_print_numbers_and_listed_words(self):
-        """Through the command Syber runs, on stderr and in a result event's ``errors`` in turn."""
+    def test_each_reason_prints_as_the_thread_keeps_it(self):
+        """Through the command Syber runs: the reasons of ``REASONS``, and the reviewed texts on stderr and in a
+        result event's ``errors`` in turn."""
         self.started()
-        for number, (head, (text, _)) in enumerate(REVIEWED.items(), 1):
+        number = 0
+        for name, (events, result, shown) in REASONS.items():
+            number += 1
+            with self.subTest(name):
+                env = {BIN_ENV: self.claude_bin(f"reason-{number}", exit=1, events=events, result={**result, "num_turns": 0})}
+                self.assertEqual(self.run_cli(*SYBER_PROPOSE, env=env), (0, f"search s{number} error (provider_failed): {shown}\n", ""))
+        for text in PLANTED[-5:]:
+            number += 1
             channel = ("stderr", "errors")[number % 2]
             options = {"stderr": text} if channel == "stderr" else {"result": {
                 "subtype": "error_during_execution", "is_error": True, "num_turns": 0, "errors": [text]}}
-            with self.subTest(head=head, channel=channel):
-                code, out, err = self.run_cli(*SYBER_PROPOSE, env={BIN_ENV: self.claude_bin(f"reviewed-{number}", exit=1, **options)})
-                self.assertEqual((code, out, err), (0, f"search s{number} error (provider_failed): {kept(channel, say(text))}\n", ""))
-                self.assertEqual(shows(out, named(text), 4), [])
-        self.assertEqual(shows(self.journal_bytes(), VALUES.values()), [])
-
-    def test_an_api_refusal_in_the_result_event_reaches_the_line_and_a_success_text_never_does(self):
-        """Nothing on stderr, no turn, an error only in the result event: the line now says what the API said."""
-        self.started()
-        refused = {"subtype": "success", "is_error": True, "api_error_status": 401, "num_turns": 0, "duration_ms": 900,
-                   "result": "Invalid API key {ANTHROPIC_KEY}\nFix external API key"}
-        code, out, err = self.run_cli(*SYBER_PROPOSE, env={BIN_ENV: self.claude_bin("refused", exit=1, result=refused)})
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "search s1 error (provider_failed): exit 1: success with is_error; API status 401; "
-                              "mentions: invalid, key; text: 86 characters\n")
-        startup = {"subtype": "error_during_execution", "is_error": True, "num_turns": 0,
-                   "errors": ["Credit balance is too low"]}
-        code, out, err = self.run_cli(*SYBER_PROPOSE, env={BIN_ENV: self.claude_bin("startup", exit=1, result=startup)})
-        self.assertEqual((code, out, err), (0, "search s2 error (provider_failed): exit 1: error_during_execution; "
-                                               "mentions: balance, credit; text: 25 characters\n", ""))
+            code, out, err = self.run_cli(*SYBER_PROPOSE, env={BIN_ENV: self.claude_bin(f"reviewed-{number}", exit=1, **options)})
+            self.assertEqual((code, out, err), (0, f"search s{number} error (provider_failed): {CHANNELS[channel]}\n", ""))
         answered = {"subtype": "success", "is_error": False, "num_turns": 1, "result": MODEL_WORDS}
         code, out, err = self.run_cli(*SYBER_PROPOSE, env={BIN_ENV: self.claude_bin("answered", exit=1, result=answered)})
-        self.assertEqual((code, out, err), (0, "search s3 error (provider_failed): exit 1: success\n", ""))
-        for text in (ANTHROPIC_KEY.encode(), b"Invalid API key", b"Credit balance", b"MODEL-WORDS"):
-            self.assertNotIn(text, self.journal_bytes())
+        self.assertEqual((code, out, err), (0, f"search s{number + 1} error (provider_failed): exit 1: success\n", ""))
+        journal = self.journal_bytes()
+        self.assertEqual(shows(journal, VALUES.values()), [])
+        for text in (b"Invalid API key", b"Credit balance", b"Spending cap", b"MODEL-WORDS", b"API error"):
+            self.assertNotIn(text, journal)
 
-    def test_a_failing_command_prints_why(self):
+    def test_a_failing_command_prints_its_exit_code(self):
         self.started()
         script = self.root.parent / "adapter.py"
         script.write_text("import sys\nsys.stdin.read()\nsys.stderr.write('no such model: claude-opus-9\\n')\nsys.exit(4)\n",
@@ -772,8 +756,7 @@ class ProposeLine(FailingCase):
             self.skipTest("--command is one command line, and on Windows it cannot carry a path with a space in it "
                           "(providers.split_command); the same failure is tested without one in Search")
         code, out, err = self.run_cli("propose", "--command", line)
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "search s1 error (provider_failed): exit 4: mentions: model; text: 28 characters\n")
+        self.assertEqual((code, out, err), (0, "search s1 error (provider_failed): exit 4\n", ""))
 
     def test_a_passing_search_prints_as_before(self):
         self.started()

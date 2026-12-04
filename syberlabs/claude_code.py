@@ -148,8 +148,8 @@ from syberlabs import githits_pace, query_guard
 from syberlabs.checks import _stop
 from syberlabs.errors import Rejected
 from syberlabs.gitspace import MAX_FILE_BYTES, Repo
-from syberlabs.providers import (RepairProvider, USAGE_FIELDS, current_meter, feed_stdin, model_usage, one_line, refuse,
-                                 split_command, stderr_head, tool_usage)
+from syberlabs.providers import (FIELDS, HOST_WORDS, STDERR_LABEL, RepairProvider, USAGE_FIELDS, current_meter, feed_stdin,
+                                 field_word, model_usage, refuse, split_command, stderr_head, tool_usage)
 from syberlabs.query_guard import query_text
 from syberlabs.search import SearchSpace
 
@@ -398,51 +398,50 @@ def _short(value, limit: int = 64) -> str | None:
     return value if isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() else None
 
 
-RESULT_ERRORS_READ = 4   # how many of an error result's ``errors`` the host reads into a failure's detail
-RESULT_TEXT_CHARS = 400  # how much of each of those strings, and of an error result's ``result``, it reads
+def host_word(result) -> str:
+    """What the host writes after ``exit N:`` for a failed run (``providers.HOST_WORDS``): ``no result event`` when
+    there was no result event; ``success with is_error`` for a ``success`` result whose ``is_error`` is ``true``;
+    the result's subtype when it is one the Agent SDK defines (``sdk.d.ts`` of ``@anthropic-ai/claude-agent-sdk``
+    0.3.316, lines 5960 and 6027); and ``subtype other`` for any other subtype, or none. Never a subtype as the
+    result spells it otherwise."""
+    if not isinstance(result, dict):
+        return HOST_WORDS[0]
+    subtype = result.get("subtype")
+    if subtype == "success" and result.get("is_error") is True:
+        return HOST_WORDS[1]
+    defined = HOST_WORDS[2:-1]
+    return defined[defined.index(subtype)] if isinstance(subtype, str) and subtype in defined else HOST_WORDS[-1]
 
 
-def result_error_text(result) -> str:
-    """What a result event that marks an error says went wrong, as one line of untrusted text; ``""`` for anything
-    else.
+def failure_fields(transcript: "Transcript") -> list[str]:
+    """What the host writes after ``host_word`` for a failed run, in the order of ``providers.FIELDS``: ``API status``
+    and the integer ``api_error_status`` of a result that marks an error (its ``is_error`` is ``true``, or its
+    subtype is not ``success``); then each event field whose values the Agent SDK gives as a fixed list, when the
+    events carry it, written by ``providers.field_word`` so that a value not on its list is ``other``:
 
-    The shape is ``SDKResultMessage`` in the Claude Agent SDK's type definitions (``sdk.d.ts`` of
-    ``@anthropic-ai/claude-agent-sdk`` 0.3.316, whose bundled binary is Claude Code). A result marks an error when
-    its ``is_error`` is ``true`` or its ``subtype`` is a string other than ``success``. Only then is it read:
+    - ``API error``: the last ``error`` of an assistant event (``SDKAssistantMessage.error``);
+    - ``terminal reason`` and ``startup failure``: the result's ``terminal_reason`` and ``startup_failure_reason``;
+    - ``rate limit``, ``rate limit type``, ``overage disabled``, ``spend limit`` and ``rate limit error``: the
+      ``status``, ``rateLimitType``, ``overageDisabledReason``, ``limitScope`` and ``errorCode`` of the last
+      ``rate_limit_event`` whose status is ``rejected``.
 
-    - ``errors`` (``SDKResultError.errors: string[]``): its first ``RESULT_ERRORS_READ`` strings;
-    - ``api_error_status`` (``SDKResultSuccess.api_error_status?: number | null``): the status, when an integer;
-    - ``result`` (``SDKResultSuccess.result: string``), and only when ``is_error`` is ``true``: the types say that a
-      ``success`` result carries the final assistant text there or, "with is_error true, the error text when the
-      turn ended on an API error".
-
-    **A result that does not mark an error is never read: its ``result`` is the model's words.** An API failure that
-    Claude Code reports here and not on stderr (a refused key, an exhausted balance) is why this is read at all.
-
-    Each string is read once, by the order ``providers.one_line`` keeps: its first ``RESULT_TEXT_CHARS`` characters,
-    normalised, with ``providers.UNREAD`` after them if the string is longer. The strings are then joined and nothing shortens
-    the line again here, so it is at most a little over ``(RESULT_ERRORS_READ + 1) * RESULT_TEXT_CHARS`` characters.
-
-    The text is not scrubbed; it joins a failure's detail, and the Build Thread keeps none of it
-    (``providers.failure_words``). Words for a reader only: this never raises, and whether a run failed is
-    decided without it.
+    **No string an event carries is copied, and a result event's text is not read**: its ``errors`` and ``result``
+    can hold what the API said, a credential included. Words for a reader only: ``[]`` if anything goes wrong, and
+    whether a run failed is decided without them.
     """
     try:
-        if not isinstance(result, dict):
-            return ""
-        failed, subtype = result.get("is_error") is True, result.get("subtype")
-        if not (failed or (isinstance(subtype, str) and subtype != "success")):
-            return ""
-        parts, errors, status = [], result.get("errors"), result.get("api_error_status")
-        if type(status) is int and 0 <= status <= 999:
-            parts.append(f"API status {status}")
-        if isinstance(errors, list):
-            parts += [one_line(error, RESULT_TEXT_CHARS) for error in errors[:RESULT_ERRORS_READ]]
-        if failed:
-            parts.append(one_line(result.get("result"), RESULT_TEXT_CHARS))
-        return "; ".join(part for part in parts if part)
+        result = transcript.result if isinstance(transcript.result, dict) else {}
+        subtype, status = result.get("subtype"), result.get("api_error_status")
+        marks = result.get("is_error") is True or (isinstance(subtype, str) and subtype != "success")
+        parts = [f"API status {status}"] if marks and type(status) is int and 0 <= status <= 999 else []
+        limit = transcript.rate_limit if isinstance(transcript.rate_limit, dict) else {}
+        found = {"API error": transcript.api_error, "terminal reason": result.get("terminal_reason"),
+                 "startup failure": result.get("startup_failure_reason"), "rate limit": limit.get("status"),
+                 "rate limit type": limit.get("rateLimitType"), "overage disabled": limit.get("overageDisabledReason"),
+                 "spend limit": limit.get("limitScope"), "rate limit error": limit.get("errorCode")}
+        return parts + [field_word(label, found.get(label)) for label, _ in FIELDS if found.get(label) is not None]
     except Exception:
-        return ""
+        return []
 
 
 def _count(value) -> int:
@@ -502,6 +501,8 @@ class Transcript:
         self.uses: dict[str, dict] = {}      # tool_use id -> {name, input, at}
         self.order: list[str] = []
         self.results: dict[str, bool] = {}   # tool_use id -> ok
+        self.api_error = None                # the last assistant event's ``error``, as it came (``failure_fields``)
+        self.rate_limit: dict | None = None  # the last ``rate_limit_info`` whose status is ``rejected``
         anonymous = 0
         for at, text in lines:
             try:
@@ -511,6 +512,11 @@ class Transcript:
             if not isinstance(event, dict):
                 continue
             kind = event.get("type")
+            if kind == "assistant" and event.get("error") is not None:
+                self.api_error = event["error"]
+            if kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict) \
+                    and event["rate_limit_info"].get("status") == "rejected":
+                self.rate_limit = event["rate_limit_info"]
             if kind == "system" and event.get("subtype") == "init":
                 self.init = event
             elif kind == "result":
@@ -1004,18 +1010,14 @@ class ClaudeCodeProvider(RepairProvider):
                     records = githits_client.read_records(records_dir, record_key)
                 subtype = (transcript.result or {}).get("subtype")
                 if failure is None and (transcript.result is None or (code != 0 and subtype != "error_max_turns")):
-                    # What the host saw (the exit code; the result's subtype, or that there was no result), then
-                    # what a result that marks an error says went wrong (``result_error_text``; a success result's
-                    # text, the model's words, is never read), then what Claude Code wrote to stderr. None replaces
-                    # another: a result with a subtype used to drop the stderr that said why. Untrusted text. Each
-                    # part was read once and normalised where it was read (``providers.one_line``); nothing shortens
-                    # it here. The Build Thread keeps none of it, only numbers and fixed words (``providers.failure_words``).
-                    seen = _short(subtype) or ("no result event" if transcript.result is None else None)
-                    if seen == "success" and transcript.result.get("is_error") is True:
-                        seen = "success with is_error"
-                    said = result_error_text(transcript.result)
-                    failure = Rejected("provider_failed",
-                                       f"exit {code}: " + "; ".join(part for part in (seen, said, stderr.strip()) if part))
+                    # What the host saw: the exit code; that there was no result event, or the result's subtype
+                    # (``host_word``); the event fields whose values the Agent SDK lists (``failure_fields``); then
+                    # what Claude Code wrote to stderr, after ``providers.STDERR_LABEL``, read once and normalised
+                    # where it was read. A result event's text is not read: it can hold what the API said, a
+                    # credential included. The Build Thread reads only the host's words (``providers.failure_words``).
+                    head = stderr.strip()
+                    parts = [host_word(transcript.result), *failure_fields(transcript), head and STDERR_LABEL + head]
+                    failure = Rejected("provider_failed", f"exit {code}: " + "; ".join(part for part in parts if part))
                 if failure is None:
                     changes, skipped = read_changes(tree, commit)
         finally:
