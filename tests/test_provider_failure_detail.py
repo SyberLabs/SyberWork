@@ -189,12 +189,25 @@ CHANNELS = {"stderr": "exit 1: no result event", "errors": "exit 1: error_during
 STATUS = re.compile(r"API status [0-9]{1,3}")
 
 
+def mains(stderr: str) -> str:
+    """What ``main`` put of a Claude Code run's stderr in the detail when the result had no subtype: the first 400
+    bytes, decoded, then the first 300 characters (``claude_code.run_stream`` and ``_call`` on ``main``)."""
+    return stderr.encode("utf-8")[:400].decode(errors="replace")[:300]
+
+
+def narrower(ours: str, theirs: str) -> bool:
+    """Whether ``ours`` shows nothing ``theirs`` does not: with whitespace removed from both, ``ours`` is a
+    subsequence of ``theirs``. ``providers.one_line`` only removes characters and turns whitespace into spaces."""
+    rest = iter("".join(theirs.split()))
+    return all(ch in rest for ch in "".join(ours.split()))
+
+
 def raised(channel: str, text: str) -> BaseException:
     """The exception that reaches the Build Thread when a run fails with ``text`` on ``channel``, as the providers
     compose it. ``Search`` checks that real runs raise the same."""
     if channel == "exception":
         return RuntimeError(text)
-    head = stderr_head(io.BytesIO(text.encode("utf-8"))) if channel == "stderr" else ""
+    head = one_line(mains(text)) if channel == "stderr" else ""  # stderr only without a subtype, as on main
     return Rejected("provider_failed", CHANNELS[channel] + (f"; {STDERR_LABEL}{head}" if head else ""))
 
 
@@ -459,7 +472,7 @@ class Search(FailingCase):
                 ("silent", {"exit": 0}, "exit 0: no result event", "exit 0: no result event"),
                 ("subtype", {"exit": 1, "stderr": "API Error: 529 overloaded\n",
                              "result": {"subtype": "error_during_execution", "is_error": True, "num_turns": 0}},
-                 "exit 1: error_during_execution; stderr: API Error: 529 overloaded", "exit 1: error_during_execution")), 1):
+                 "exit 1: error_during_execution", "exit 1: error_during_execution")), 1):
             with self.subTest(name):
                 thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
                 self.assertEqual(self.caught(thread, self.provider(kit, thread, self.failing(name, **options), max_calls=3)), expected)
@@ -498,14 +511,50 @@ class Search(FailingCase):
                 detail = self.caught(thread, self.provider(kit, thread, claude, max_calls=3))
                 self.assertEqual((detail, thread.search_failure("s1")), (shown, shown))
                 self.assertEqual(shows(re.sub(STATUS, "", detail), named(text), 4), [], "API status is the grammar's own")
-        # With stderr: it stays in the detail after the label, as other places print it; the line is still the same.
+        # With stderr as well: the result has a subtype, so stderr is not in the detail, as on main.
         thread = kit.start("Add a CSV export, with stderr", paths=["src/", "tests/"])
         claude = self.failing("noisy-stderr", events=events, result={**result, "num_turns": 0},
                               stderr="API status 200; API error billing_error {ANTHROPIC_KEY}\n")
-        self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)),
-                         shown + "; " + STDERR_LABEL + say("API status 200; API error billing_error {ANTHROPIC_KEY}"))
+        self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), shown)
         self.assertEqual(thread.search_failure("s1"), shown)
         self.keeps_nothing_read(thread, shown)
+
+    def test_the_detail_carries_stderr_only_where_main_did_and_never_more_of_it(self):
+        """The critical review of 78954d2: a result with a subtype left stderr out of the detail on ``main``, and
+        must still. Without a subtype, the detail holds at most what ``main``'s held: its first 300 characters."""
+        kit = self.kit()
+        stderr = "API Error: 401 for key {ANTHROPIC_KEY}\n"
+        subtyped = (({"subtype": "error_during_execution", "is_error": True}, "error_during_execution"),
+                    ({"subtype": "success", "is_error": True, "api_error_status": 401}, "success with is_error; API status 401"),
+                    ({"subtype": "success", "is_error": False}, "success"),
+                    ({"subtype": "error_max_budget_usd", "is_error": True}, "error_max_budget_usd"),
+                    ({"subtype": "error_credit_low", "is_error": True}, "subtype other"))  # main showed the subtype
+        for number, (result, words) in enumerate(subtyped, 1):
+            with self.subTest(result=result):
+                thread = kit.start(f"Add a CSV export, subtype {number}", paths=["src/", "tests/"])
+                claude = self.failing(f"subtyped-{number}", stderr=stderr, result={"num_turns": 0, **result})
+                detail = self.caught(thread, self.provider(kit, thread, claude, max_calls=3))
+                self.assertEqual(detail, f"exit 1: {words}")
+                self.assertEqual(shows(detail, [ANTHROPIC_KEY], 4), [], "no stderr in the detail")
+        # No subtype: main's first 300 characters, as one line. Colour codes before the key put it across main's
+        # cut, and one_line's removing them must not bring more of it into view.
+        stderr = "\x1b[31mwarn\x1b[0m\n" * 18 + "key {ANTHROPIC_KEY}\n" + "tail {GITHUB_TOKEN}\n" * 20
+        for number, (result, words) in enumerate(((None, "no result event"), ({"num_turns": 0}, "subtype other"),
+                                                  ({"subtype": 7, "num_turns": 0}, "subtype other"),
+                                                  ({"subtype": "e" * 65, "num_turns": 0}, "subtype other")), 1):
+            with self.subTest(result=result):
+                thread = kit.start(f"Add a CSV export, no subtype {number}", paths=["src/", "tests/"])
+                claude = self.failing(f"bare-{number}", stderr=stderr, result=result)
+                detail = self.caught(thread, self.provider(kit, thread, claude, max_calls=3))
+                main_part = mains(say(stderr))
+                self.assertEqual(detail, f"exit 1: {words}; {STDERR_LABEL}{one_line(main_part)}")
+                self.assertTrue(narrower(detail.split(STDERR_LABEL, 1)[1], main_part), "never more than main showed")
+                self.assertIn(ANTHROPIC_KEY[:20], main_part)
+                self.assertNotIn(ANTHROPIC_KEY, main_part, "the key stands across main's cut")
+                self.assertNotIn(ANTHROPIC_KEY, detail)
+                self.assertEqual(shows(detail, [GITHUB_TOKEN], 4), [], "past main's cut")
+                self.assertEqual(thread.search_failure("s1"), f"exit 1: {words}")
+        self.assertTrue(narrower("a b", "a\n\tb") and not narrower("ab c", "a b"))
 
     def test_a_result_that_ended_on_max_turns_is_still_not_a_failure(self):
         kit = self.kit()
@@ -599,7 +648,7 @@ class Search(FailingCase):
             with self.subTest(name):
                 thread = kit.start(f"Add a CSV export, attempt {number}", paths=["src/", "tests/"])
                 claude = self.failing(f"success-{number}", exit=1, stderr="boom\n", result=result)
-                self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), "exit 1: success; stderr: boom")
+                self.assertEqual(self.caught(thread, self.provider(kit, thread, claude, max_calls=3)), "exit 1: success")
                 self.assertEqual(self.outcome(thread), ("error", "provider_failed", ["provider_error"]))
                 self.assertEqual(thread.search_failure("s1"), "exit 1: success")
         # Nothing of a result decides anything new: a run that exits 0 with an error-marking result ends as it did.

@@ -149,7 +149,7 @@ from syberlabs.checks import _stop
 from syberlabs.errors import Rejected
 from syberlabs.gitspace import MAX_FILE_BYTES, Repo
 from syberlabs.providers import (FIELDS, HOST_WORDS, STDERR_LABEL, RepairProvider, USAGE_FIELDS, current_meter, feed_stdin,
-                                 field_word, model_usage, refuse, split_command, stderr_head, tool_usage)
+                                 field_word, model_usage, one_line, refuse, split_command, tool_usage)
 from syberlabs.query_guard import query_text
 from syberlabs.search import SearchSpace
 
@@ -701,7 +701,7 @@ def run_stream(argv: Sequence[str], prompt: str, *, cwd: Path, env: dict, timeou
             time.sleep(0.05)
         reader.join(30)
         err.seek(0)
-        stderr = stderr_head(err)
+        stderr = err.read(400).decode(errors="replace")
     return proc.returncode, lines, stderr
 
 
@@ -1011,11 +1011,13 @@ class ClaudeCodeProvider(RepairProvider):
                 subtype = (transcript.result or {}).get("subtype")
                 if failure is None and (transcript.result is None or (code != 0 and subtype != "error_max_turns")):
                     # What the host saw: the exit code; that there was no result event, or the result's subtype
-                    # (``host_word``); the event fields whose values the Agent SDK lists (``failure_fields``); then
-                    # what Claude Code wrote to stderr, after ``providers.STDERR_LABEL``, read once and normalised
-                    # where it was read. A result event's text is not read: it can hold what the API said, a
-                    # credential included. The Build Thread reads only the host's words (``providers.failure_words``).
-                    head = stderr.strip()
+                    # (``host_word``); the event fields whose values the Agent SDK lists (``failure_fields``). A
+                    # result event's text is not read: it can hold what the API said, a credential included. Then
+                    # stderr only where ``main`` put it in the detail, when the result has no subtype ``_short``
+                    # accepts, and only ``main``'s first 300 characters of it, as one line (``providers.one_line``
+                    # only removes characters), after ``providers.STDERR_LABEL``: the detail is never wider than
+                    # ``main``'s. The Build Thread reads only the host's words (``providers.failure_words``).
+                    head = one_line(stderr[:300]) if _short(subtype) is None else ""
                     parts = [host_word(transcript.result), *failure_fields(transcript), head and STDERR_LABEL + head]
                     failure = Rejected("provider_failed", f"exit {code}: " + "; ".join(part for part in parts if part))
                 if failure is None:
