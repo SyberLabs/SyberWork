@@ -34,7 +34,6 @@ import contextvars
 import json
 import os
 import random
-import re
 import shlex
 import subprocess
 import tempfile
@@ -43,6 +42,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from syberlabs.errors import Rejected
 from syberlabs.search import SearchSpace
@@ -228,30 +228,24 @@ def feed_stdin(proc: subprocess.Popen, data: bytes) -> threading.Thread:
     return thread
 
 
-# Why a search failed, from a failing program to the person who reads a line about it. ``one_line`` and
-# ``stderr_head`` read a bounded part of a failed command's stderr as one line, for a refusal's detail. The Build
-# Thread reads none of that text: where it catches the failure, ``failure_words`` writes one line from what the host
-# itself wrote at the start of the detail, which is integers and values of fixed lists. The thread keeps and returns
-# only that line, and ``syberlabs propose`` prints it.
+# Why a search failed, for the person who reads a line about it. The line is written only from values the host
+# makes: the exit code, an integer API status, and values of fields whose values the Claude Agent SDK gives as fixed
+# lists. They travel on the refusal as a ``FailureReason`` (its ``failure_reason`` attribute), beside its detail and
+# apart from it. Nothing here reads a refusal's detail, stderr or any other text a provider wrote; the detail is
+# composed and printed elsewhere exactly as before. The Build Thread keeps and returns only the line, and
+# ``syberlabs propose`` prints it.
 FAILURE_DETAIL_CHARS = 300  # the most ``failure_words`` says about a failure
-STDERR_HEAD_BYTES = 400     # how much of a failed command's stderr the host reads
-FAILURE_READ_CHARS = 4000   # how much of a text ``one_line`` reads unless told otherwise
-# Ends a text that a read limit cut, so a reader of the detail knows that more was written.
-UNREAD = "[more unread]"
-# Written before a failed command's stderr in a detail. Free text always stands after this label and never where the
-# host's own words stand, so nothing a failing program writes is read as one of them (``failure_words``).
-STDERR_LABEL = "stderr: "
 # Written for a value that is not on the list of its field.
 OTHER = "other"
-# What the host writes after ``exit N:`` for a failed Claude Code run (``claude_code.host_word``): that there was no
-# result event; the result's subtype when it is one the Agent SDK defines (``SDKResultSuccess.subtype`` and
+# What the host says it saw of a failed Claude Code run (``claude_code.host_word``): that there was no result event;
+# the result's subtype when it is one the Agent SDK defines (``SDKResultSuccess.subtype`` and
 # ``SDKResultError.subtype``, ``sdk.d.ts`` of ``@anthropic-ai/claude-agent-sdk`` 0.3.316, lines 6027 and 5960);
 # ``success with is_error``; or ``subtype other``.
 HOST_WORDS = ("no result event", "success with is_error", "success", "error_during_execution", "error_max_turns",
               "error_max_budget_usd", "error_max_structured_output_retries", "subtype " + OTHER)
 # Fields of Claude Code's ``stream-json`` events whose values that ``sdk.d.ts`` gives as a fixed list: the label the
-# host writes before a value, and the list, in the order the host writes them. A value is written as its list spells
-# it, and anything else (another string, a number, a list) as ``other`` (``field_word``).
+# line writes before a value, and the list, in the order the line writes them. A value is written as its list
+# spells it, and anything else (another string, a number, a list) as ``other`` (``field_word``).
 FIELDS = (
     # ``SDKAssistantMessage.error`` (line 3718), type ``SDKAssistantMessageError`` (line 3800): why an API call
     # failed, on the assistant message Claude Code writes for that failure.
@@ -273,7 +267,7 @@ FIELDS = (
                          "org_config_refused", "sandbox_required_unavailable")),
     # ``SDKRateLimitEvent.rate_limit_info`` (line 5923), type ``SDKRateLimitInfo`` (lines 5931 to 5951): its
     # ``status``, ``rateLimitType``, ``overageDisabledReason``, ``limitScope`` ("which spend limit blocked the
-    # request") and ``errorCode``. The host writes these only from an event whose status is ``rejected``.
+    # request") and ``errorCode``. The host takes these only from an event whose status is ``rejected``.
     ("rate limit", ("allowed", "allowed_warning", "rejected")),
     ("rate limit type", ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included",
                          "overage")),
@@ -288,45 +282,23 @@ FIELDS = (
 # A class of any other module is ``exception other``, whatever its name.
 BUILTIN_EXCEPTIONS = tuple(sorted(name for name, value in vars(builtins).items()
                                   if isinstance(value, type) and issubclass(value, BaseException)))
-_EXCEPTION_WORDS = tuple("exception " + name for name in BUILTIN_EXCEPTIONS + (OTHER,))
-_FIELD_WORDS = tuple(tuple(f"{label} {value}" for value in values + (OTHER,)) for label, values in FIELDS)
-_EXIT = re.compile(r"exit (-?[0-9]{1,10})(?::(?: |$)|$)")
-_STATUS = re.compile(r"API status ([0-9]{1,3})")
-# A terminal escape sequence that is read to its end: CSI (ESC [ ... final byte) or OSC (ESC ] ... BEL or ESC \).
-_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
-def one_line(text, limit: int = FAILURE_READ_CHARS, *, cut: bool = False) -> str:
-    """The first ``limit`` characters of untrusted failure text as one printable line, with ``UNREAD`` after them if
-    anything was left unread. ``cut`` says the caller already left some unread (``stderr_head``).
-
-    Terminal escape sequences are removed whole; every other non-printable character is removed; each run of
-    whitespace, line ends included, is one space.
-
-    **The line is not scrubbed: a credential in the text is still in it.** It is for a refusal's detail, after
-    ``STDERR_LABEL``, where the Build Thread does not read it (``failure_words``), and not for a person.
-    """
-    if not isinstance(text, str):
-        return ""
-    cut = cut or len(text) > limit
-    text = _SEQUENCE.sub("", text[:limit])
-    if not text.isprintable():
-        text = "".join(ch if ch.isprintable() else " " if ch.isspace() else "" for ch in text)
-    return " ".join(text.split() + [UNREAD] * cut)
-
-
-def stderr_head(stream, limit: int = STDERR_HEAD_BYTES) -> str:
-    """A failed command's stderr, read from ``stream`` where it stands: its first ``limit`` bytes as one line
-    (``one_line``), with ``UNREAD`` after them when the stream holds more. Not scrubbed."""
-    raw = stream.read(limit + 1)
-    return one_line(raw[:limit].decode(errors="replace"), cut=len(raw) > limit)
+class FailureReason(NamedTuple):
+    """Why a provider run failed, as the host saw it, in structured values only: the exit code, one of
+    ``HOST_WORDS``, the API status, and ``(label, word)`` pairs of ``FIELDS`` whose words come from ``field_word``.
+    A provider sets it on the refusal it raises, as ``failure_reason``; ``failure_words`` checks every part again."""
+    exit: int | None = None
+    host: str | None = None
+    status: int | None = None
+    fields: tuple = ()
 
 
 def field_word(label: str, value) -> str:
-    """``label`` and ``value`` as the host writes them into a detail: the value as the list of its field in
-    ``FIELDS`` spells it, or ``other`` when it is not on that list. Never the value as it came, otherwise."""
+    """``value`` as the list of the field ``label`` in ``FIELDS`` spells it, or ``other`` when it is not on that
+    list. Never the value as it came, otherwise."""
     values = dict(FIELDS)[label]
-    return f"{label} {values[values.index(value)] if isinstance(value, str) and value in values else OTHER}"
+    return values[values.index(value)] if isinstance(value, str) and value in values else OTHER
 
 
 def exception_word(exc: BaseException) -> str:
@@ -336,47 +308,40 @@ def exception_word(exc: BaseException) -> str:
     return "exception " + (name if name in BUILTIN_EXCEPTIONS and getattr(builtins, name) is type(exc) else OTHER)
 
 
-def _segment(line: str, words: tuple) -> tuple[str | None, str]:
-    """The first ``; ``-separated segment of ``line`` as the word of ``words`` that it equals, and the rest of
-    ``line``; or ``None`` and ``line`` itself when it equals none of them."""
-    segment, _, rest = line.partition("; ")
-    return (words[words.index(segment)], rest) if segment in words else (None, line)
+def _constant(value, words: tuple) -> str | None:
+    """The element of ``words`` that ``value`` equals, or ``None``: what is written is always the constant."""
+    return words[words.index(value)] if isinstance(value, str) and value in words else None
 
 
-def failure_words(text, limit: int = FAILURE_DETAIL_CHARS) -> str:
+def failure_words(exc: BaseException, limit: int = FAILURE_DETAIL_CHARS) -> str:
     """Why a search ended in error, as one line of at most ``limit`` characters that holds nothing a provider wrote.
 
-    ``text`` is what the exception that ended the search says: a refusal's detail, or ``exception_word`` of any other
-    exception. Only what this repository's own code writes at its start is read, by a closed grammar from the first
-    character, one whole ``; ``-separated segment at a time: ``exit`` and the exit code; then one of ``HOST_WORDS``;
-    then ``API status`` and at most three digits; then, for each field of ``FIELDS`` in order, its label and a value
-    of its list or ``other``. Or, alone, ``exception`` and the name of one of Python's own exception classes or
-    ``other``. Each part may be absent. Reading stops at the first segment that is none of these, and nothing after
-    it is read: a failed command's stderr stands after ``STDERR_LABEL``, which no part begins with, and a result
-    event's text is not in a detail at all.
-
-    The line is written from what was parsed: the exit code and the status as integers, and every word as the
-    element of a constant here that the segment equals. So the line is the same whatever text stands after the
-    host's words. A line too long for ``limit`` loses its last parts first, then everything.
+    Of a refusal, only its ``failure_reason`` is read, and only when it is a ``FailureReason``: ``exit`` and the exit
+    code; then its host word when it is one of ``HOST_WORDS``; then ``API status`` and the status when it is an
+    integer from 0 to 999; then, in the order of ``FIELDS``, each label with its word when the word is on the field's
+    list or is ``other``. Any other part is left out. A refusal without one says nothing (``""``). Of any other
+    exception, ``exception_word``. The refusal's detail and an exception's message are never read, so the line is the
+    same whatever text they hold. Every word written is a constant of this file and every number an ``int``. A line
+    too long for ``limit`` loses its last parts first, then everything.
     """
-    line = text[:FAILURE_READ_CHARS] if isinstance(text, str) else ""
-    found = _EXIT.match(line)
-    if not found:
-        word = _segment(line, _EXCEPTION_WORDS)[0] or ""
+    if not isinstance(exc, Rejected):
+        word = exception_word(exc)
         return word if len(word) <= limit else ""
-    code, line, parts = int(found[1]), line[found.end():], []
-    word, line = _segment(line, HOST_WORDS)
-    parts += [word] if word else []
-    segment, _, rest = line.partition("; ")
-    found = _STATUS.fullmatch(segment)
-    if found:
-        parts, line = parts + [f"API status {int(found[1])}"], rest
-    for words in _FIELD_WORDS:
-        word, line = _segment(line, words)
-        parts += [word] if word else []
-    while parts and len(f"exit {code}: " + "; ".join(parts)) > limit:
+    reason = getattr(exc, "failure_reason", None)
+    if not isinstance(reason, FailureReason) or type(reason.exit) is not int or not -10 ** 10 < reason.exit < 10 ** 10:
+        return ""
+    host = _constant(reason.host, HOST_WORDS)
+    parts = [host] if host else []
+    if type(reason.status) is int and 0 <= reason.status <= 999:
+        parts.append(f"API status {reason.status}")
+    given = dict(pair for pair in reason.fields if isinstance(pair, tuple) and len(pair) == 2) \
+        if isinstance(reason.fields, tuple) else {}
+    for label, values in FIELDS:
+        word = _constant(given.get(label), values + (OTHER,))
+        parts += [f"{label} {word}"] if word else []
+    while parts and len(f"exit {reason.exit}: " + "; ".join(parts)) > limit:
         parts.pop()
-    said = f"exit {code}" + (": " + "; ".join(parts) if parts else "")
+    said = f"exit {reason.exit}" + (": " + "; ".join(parts) if parts else "")
     return said if len(said) <= limit else ""
 
 
@@ -411,8 +376,7 @@ def run_json(argv: Sequence[str], payload: dict, *, timeout: int, cwd: str | Pat
         writer.join(5)
         if proc.returncode != 0:
             err.seek(0)
-            head = stderr_head(err)
-            raise Rejected("provider_failed", f"exit {proc.returncode}" + (f": {STDERR_LABEL}{head}" if head else ""))
+            raise Rejected("provider_failed", f"exit {proc.returncode}: {err.read(400).decode(errors='replace')}")
         out.seek(0)
         data = out.read(MAX_RESPONSE_BYTES + 1)
     if len(data) > MAX_RESPONSE_BYTES:

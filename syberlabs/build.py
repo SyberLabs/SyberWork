@@ -40,7 +40,7 @@ from syberlabs.gitspace import CANDIDATE_REFS, MAX_FILE_BYTES, GitError, Repo
 from syberlabs.journal import Journal
 from syberlabs import retention
 from syberlabs.canonical import canonical
-from syberlabs.providers import PatchProvider, exception_word, failure_words, metered, model_usage
+from syberlabs.providers import PatchProvider, failure_words, metered, model_usage
 from syberlabs.retrieval import Excerpt, context_digest, select
 from syberlabs.search import REFUSAL_REASONS, Budget, Candidate, CheckResult, Evaluation, MergeResult, SearchProvider
 from syberlabs.session import NoWrite, Session
@@ -99,12 +99,12 @@ def _refused(code: str, detail: str, repo, parent: str, commit: str) -> Rejected
 
 def _failure_words(exc: BaseException) -> str:
     """Why the exception that ended a search did, as one line of numbers and fixed words (``providers.failure_words``):
-    of a ``Rejected``, what the host wrote at the start of its detail; of any other exception, the name of its class
-    when that is one of Python's own (``providers.exception_word``). No text a failing program wrote is read: the
-    rest of a detail and an exception's message stay where they are. Words for a reader only: they never change how
-    a search ends, so anything that goes wrong in making them leaves none."""
+    of a ``Rejected``, the structured ``failure_reason`` its provider set beside the detail; of any other exception,
+    the name of its class when that is one of Python's own. No text a failing program wrote is read: a refusal's
+    detail and an exception's message stay where they are. Words for a reader only: they never change how a search
+    ends, so anything that goes wrong in making them leaves none."""
     try:
-        return failure_words(exc.detail if isinstance(exc, Rejected) else exception_word(exc))
+        return failure_words(exc)
     except Exception:
         return ""
 
