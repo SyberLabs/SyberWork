@@ -150,6 +150,7 @@ from syberlabs.errors import Rejected
 from syberlabs.gitspace import MAX_FILE_BYTES, Repo
 from syberlabs.providers import (RepairProvider, USAGE_FIELDS, current_meter, feed_stdin, model_usage, refuse, split_command,
                                  tool_usage)
+from syberlabs.providers import FIELDS, HOST_WORDS, FailureReason, field_word
 from syberlabs.query_guard import query_text
 from syberlabs.search import SearchSpace
 
@@ -398,6 +399,54 @@ def _short(value, limit: int = 64) -> str | None:
     return value if isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() else None
 
 
+def host_word(result) -> str:
+    """What the host says it saw of a failed run (``providers.HOST_WORDS``): ``no result event`` when there was no
+    result event; ``success with is_error`` for a ``success`` result whose ``is_error`` is ``true``; the result's
+    subtype when it is one the Agent SDK defines (``sdk.d.ts`` of ``@anthropic-ai/claude-agent-sdk`` 0.3.316, lines
+    5960 and 6027); and ``subtype other`` for any other subtype, or none. Never a subtype as the result spells it
+    otherwise."""
+    if not isinstance(result, dict):
+        return HOST_WORDS[0]
+    subtype = result.get("subtype")
+    if subtype == "success" and result.get("is_error") is True:
+        return HOST_WORDS[1]
+    defined = HOST_WORDS[2:-1]
+    return defined[defined.index(subtype)] if isinstance(subtype, str) and subtype in defined else HOST_WORDS[-1]
+
+
+def failure_reason(code: int, transcript: "Transcript") -> FailureReason:
+    """Why a run failed, as structured values for the line ``propose`` prints (``providers.failure_words``): the exit
+    code; ``host_word``; the integer ``api_error_status`` of a result that marks an error (its ``is_error`` is
+    ``true``, or its subtype is not ``success``); and, when the events carry them, the fields whose values the Agent
+    SDK gives as fixed lists, each written by ``providers.field_word`` so that a value not on its list is ``other``:
+
+    - ``API error``: the last ``error`` of an assistant event (``SDKAssistantMessage.error``);
+    - ``terminal reason`` and ``startup failure``: the result's ``terminal_reason`` and ``startup_failure_reason``;
+    - ``rate limit``, ``rate limit type``, ``overage disabled``, ``spend limit`` and ``rate limit error``: the
+      ``status``, ``rateLimitType``, ``overageDisabledReason``, ``limitScope`` and ``errorCode`` of the last
+      ``rate_limit_event`` whose status is ``rejected``.
+
+    **No string an event carries is copied, and neither a result event's text nor stderr is read.** It travels on the
+    refusal beside its detail, which is composed as before. Words for a reader only: if anything goes wrong, only the
+    exit code, and whether a run failed is decided without it.
+    """
+    try:
+        result = transcript.result if isinstance(transcript.result, dict) else {}
+        subtype, status = result.get("subtype"), result.get("api_error_status")
+        marks = result.get("is_error") is True or (isinstance(subtype, str) and subtype != "success")
+        limit = transcript.rate_limit if isinstance(transcript.rate_limit, dict) else {}
+        found = {"API error": transcript.api_error, "terminal reason": result.get("terminal_reason"),
+                 "startup failure": result.get("startup_failure_reason"), "rate limit": limit.get("status"),
+                 "rate limit type": limit.get("rateLimitType"), "overage disabled": limit.get("overageDisabledReason"),
+                 "spend limit": limit.get("limitScope"), "rate limit error": limit.get("errorCode")}
+        return FailureReason(code, host_word(transcript.result),
+                             status if marks and type(status) is int and 0 <= status <= 999 else None,
+                             tuple((label, field_word(label, found.get(label))) for label, _ in FIELDS
+                                   if found.get(label) is not None))
+    except Exception:
+        return FailureReason(code)
+
+
 def _count(value) -> int:
     return value if type(value) is int and value >= 0 else 0
 
@@ -455,6 +504,8 @@ class Transcript:
         self.uses: dict[str, dict] = {}      # tool_use id -> {name, input, at}
         self.order: list[str] = []
         self.results: dict[str, bool] = {}   # tool_use id -> ok
+        self.api_error = None                # the last assistant event's ``error``, as it came (``failure_reason``)
+        self.rate_limit: dict | None = None  # the last ``rate_limit_info`` whose status is ``rejected``
         anonymous = 0
         for at, text in lines:
             try:
@@ -464,6 +515,11 @@ class Transcript:
             if not isinstance(event, dict):
                 continue
             kind = event.get("type")
+            if kind == "assistant" and event.get("error") is not None:
+                self.api_error = event["error"]
+            if kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict) \
+                    and event["rate_limit_info"].get("status") == "rejected":
+                self.rate_limit = event["rate_limit_info"]
             if kind == "system" and event.get("subtype") == "init":
                 self.init = event
             elif kind == "result":
@@ -958,6 +1014,9 @@ class ClaudeCodeProvider(RepairProvider):
                 subtype = (transcript.result or {}).get("subtype")
                 if failure is None and (transcript.result is None or (code != 0 and subtype != "error_max_turns")):
                     failure = Rejected("provider_failed", f"exit {code}: " + (_short(subtype) or stderr[:300]))
+                    # Why, for the line ``propose`` prints, as structured values beside the detail and never read
+                    # from it: the detail above is composed exactly as before (``failure_reason``).
+                    failure.failure_reason = failure_reason(code, transcript)
                 if failure is None:
                     changes, skipped = read_changes(tree, commit)
         finally:

@@ -660,7 +660,13 @@ def _run(kit: Kit, args) -> int:
         for candidate in found:
             scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(candidate.scope_violations + candidate.limit_violations)
             print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
+        # A search that ended in error: the code as before, then why, on the same line: what the thread kept of the
+        # failure, which is numbers and fixed words and nothing a provider wrote (``Thread.search_failure``). The line
+        # without the words is a prefix of the line with them. They decide nothing, and when there are none the line
+        # is the old one.
+        words = thread.search_failure(search["id"]) if search["error"] else ""
         print(f"search {search['id']} {search['stopped']}" + (f" ({search['error']})" if search["error"] else "")
+              + (f": {words}" if words else "")
               + (f"; provider recommends {', '.join(search['recommended'])} (a signal, not a verdict)" if search["recommended"] else ""))
         if found:
             print(f"next: syberlabs check {found[-1].id}")
