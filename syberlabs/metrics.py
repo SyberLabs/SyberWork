@@ -53,7 +53,8 @@ import re
 import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
 
 from syberlabs import _patterns, critic
 from syberlabs.clock import as_seconds
@@ -438,7 +439,7 @@ def _blocked(events: list[Event], web: Metric, githits: Metric) -> Metric:
     return Metric(None, (), "no lookup facts in the record")
 
 
-def _critic_rejects(events: list[Event], event: Event, check: Any) -> bool:
+def _critic_rejects(events: list[Event], event: Event, check: object) -> bool:
     """A critic check that did not pass, or passed with an observation counting a high finding."""
     if not isinstance(check, dict) or not critic.is_critic(check.get("name")):
         return False
@@ -486,7 +487,7 @@ def _interventions(events: list[Event], agents: set[str]) -> Metric:
                   "human_intervention facts and acts by an actor other than the host and the unattended runner")
 
 
-def _runner(events: list[Event]) -> Any:
+def _runner(events: list[Event]) -> object:
     """Who the first ``unattended`` fact says ran the thread unattended (None when no fact says so)."""
     return next((f.get("by") for f in (fact(e, UNATTENDED) for e in events) if f and f.get("unattended") is True), None)
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 
-def translate_stabilize(outcome: Mapping[str, Any]) -> dict:
+def translate_stabilize(outcome: Mapping[str, Any]) -> dict[str, Any]:
     """Map a stabilize result onto an admission decision, an effect, or neither.
 
     ``event`` is one of:
