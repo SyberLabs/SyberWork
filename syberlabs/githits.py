@@ -98,6 +98,7 @@ import urllib.request
 from datetime import datetime, timezone
 from os import environ as _process_environ
 from pathlib import Path
+from collections.abc import Callable
 from typing import NamedTuple
 
 from syberlabs.canonical import canonical
@@ -697,60 +698,102 @@ def grep_request(pattern: str, targets, *, pattern_type: str | None = None, igno
 
 # --------------------------------------------------------------------------------------------------------- filtering
 
-def _filter(op: str, data: dict, exclude: Exclusions, licenses: LicensePolicy) -> tuple:
-    """(status, data, returned, dropped for an excluded owner, dropped by the license policy): layers (b) and (c),
-    then the license policy over what is left."""
-    if op == "example":
-        if any(exclude.mentioned(text) for text in _strings(data)):
-            return BLOCKED, None, 0, 1, 0
-        if not all(licenses.allows(item) for item in example_licenses(data)):
-            return OK, None, 0, 0, 1
-        return OK, data, 1, 0, 0
-    if op == "read":
-        served = data.get("target_resolution") if isinstance(data.get("target_resolution"), dict) else {}
-        source = data.get("source") if isinstance(data.get("source"), dict) else {}
-        identities = [(served.get(key) or {}).get("repo_url") for key in ("served", "resolved_requested")
-                      if isinstance(served.get(key), dict)]
-        identities += [source.get("repo_url"), source.get("url"), data.get("docs_read_target")]
-        if any(exclude.names(item) for item in identities):
-            return OK, None, 0, 1, 0
-        content = data.get("content") if isinstance(data.get("content"), dict) else {}
-        if any(exclude.mentioned(text) for text in _strings(data)):  # the body, and its title and breadcrumbs
-            return BLOCKED, None, 0, 1, 0
-        if not (licenses.admits(data) and licenses.admits(data.get("metadata"))):
-            return OK, None, 0, 0, 1
-        return OK, data, 1 if content else 0, 0, 0
-    if op == "search":
-        result = data.get("result") if isinstance(data.get("result"), dict) else None
-        hits = result.get("results") if result and isinstance(result.get("results"), list) else []
-        clean = [hit for hit in hits if not _hit_excluded(hit, exclude)]
-        kept = [hit for hit in clean if licenses.admits(hit) and licenses.admits(hit.get("locator"))]
-        if result is not None and isinstance(result.get("results"), list):
-            data = {**data, "result": {**result, "results": kept}}
-        return OK, data, len(kept), len(hits) - len(clean), len(clean) - len(kept)
-    if op == "grep":
-        hits = data.get("hits") if isinstance(data.get("hits"), list) else []
-        clean = [hit for hit in hits if not (isinstance(hit, dict) and (
-            exclude.names(hit.get("repo_url")) or exclude.names(hit.get("page_url"))
-            or exclude.names(((hit.get("read") or {}) if isinstance(hit.get("read"), dict) else {}).get("target"))
-            or any(exclude.mentioned(text) for text in _strings(hit))))]  # the line and its context, as a read body
-        kept = [hit for hit in clean if licenses.admits(hit)]
-        return OK, {**data, "hits": kept}, len(kept), len(hits) - len(clean), len(clean) - len(kept)
-    if op == "list":
-        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
-        resolution = data.get("target_resolution") if isinstance(data.get("target_resolution"), dict) else {}
-        identities = [(resolution.get(key) or {}).get("repo_url") for key in ("served", "resolved_requested")
-                      if isinstance(resolution.get(key), dict)] + [data.get("canonical_target")]
-        if any(exclude.names(item) for item in identities):
-            clean = []
-        else:
-            clean = [entry for entry in entries if not (isinstance(entry, dict) and (any(
-                exclude.names((entry.get(action) or {}).get("target"))
+# (status, data, returned, dropped for an excluded owner, dropped by the license policy)
+Filtered = tuple[str, dict | None, int, int, int]
+
+
+def _dict_at(data: dict, key: str) -> dict:
+    value = data.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _list_at(data: dict, key: str) -> list:
+    value = data.get(key)
+    return value if isinstance(value, list) else []
+
+
+def _served_identities(resolution: dict) -> list:
+    """The repositories a target resolution says served or was asked for."""
+    return [(resolution.get(key) or {}).get("repo_url") for key in ("served", "resolved_requested")
+            if isinstance(resolution.get(key), dict)]
+
+
+def _filter_example(data: dict, exclude: Exclusions, licenses: LicensePolicy) -> Filtered:
+    if any(exclude.mentioned(text) for text in _strings(data)):
+        return BLOCKED, None, 0, 1, 0
+    if not all(licenses.allows(item) for item in example_licenses(data)):
+        return OK, None, 0, 0, 1
+    return OK, data, 1, 0, 0
+
+
+def _filter_read(data: dict, exclude: Exclusions, licenses: LicensePolicy) -> Filtered:
+    source = _dict_at(data, "source")
+    identities = _served_identities(_dict_at(data, "target_resolution"))
+    identities += [source.get("repo_url"), source.get("url"), data.get("docs_read_target")]
+    if any(exclude.names(item) for item in identities):
+        return OK, None, 0, 1, 0
+    if any(exclude.mentioned(text) for text in _strings(data)):  # the body, and its title and breadcrumbs
+        return BLOCKED, None, 0, 1, 0
+    if not (licenses.admits(data) and licenses.admits(data.get("metadata"))):
+        return OK, None, 0, 0, 1
+    return OK, data, 1 if _dict_at(data, "content") else 0, 0, 0
+
+
+def _filter_search(data: dict, exclude: Exclusions, licenses: LicensePolicy) -> Filtered:
+    result = data.get("result") if isinstance(data.get("result"), dict) else None
+    hits = result.get("results") if result and isinstance(result.get("results"), list) else []
+    clean = [hit for hit in hits if not _hit_excluded(hit, exclude)]
+    kept = [hit for hit in clean if licenses.admits(hit) and licenses.admits(hit.get("locator"))]
+    if result is not None and isinstance(result.get("results"), list):
+        data = {**data, "result": {**result, "results": kept}}
+    return OK, data, len(kept), len(hits) - len(clean), len(clean) - len(kept)
+
+
+def _grep_hit_excluded(hit: object, exclude: Exclusions) -> bool:
+    """A grep hit served from an excluded owner, or whose line and context cite one, as a read body would."""
+    if not isinstance(hit, dict):
+        return False
+    return (exclude.names(hit.get("repo_url")) or exclude.names(hit.get("page_url"))
+            or exclude.names(_dict_at(hit, "read").get("target"))
+            or any(exclude.mentioned(text) for text in _strings(hit)))
+
+
+def _filter_grep(data: dict, exclude: Exclusions, licenses: LicensePolicy) -> Filtered:
+    hits = _list_at(data, "hits")
+    clean = [hit for hit in hits if not _grep_hit_excluded(hit, exclude)]
+    kept = [hit for hit in clean if licenses.admits(hit)]
+    return OK, {**data, "hits": kept}, len(kept), len(hits) - len(clean), len(clean) - len(kept)
+
+
+def _entry_excluded(entry: object, exclude: Exclusions) -> bool:
+    """A list entry whose read or browse target is an excluded owner, or whose text cites one."""
+    if not isinstance(entry, dict):
+        return False
+    return (any(exclude.names(entry[action].get("target"))
                 for action in ("read", "browse") if isinstance(entry.get(action), dict))
-                or any(exclude.mentioned(text) for text in _strings(entry))))]
-        kept = [entry for entry in clean if licenses.admits(entry)] if licenses.admits(data) else []
-        return OK, {**data, "entries": kept}, len(kept), len(entries) - len(clean), len(clean) - len(kept)
-    raise GitHitsError("unknown_operation", op)
+            or any(exclude.mentioned(text) for text in _strings(entry)))
+
+
+def _filter_list(data: dict, exclude: Exclusions, licenses: LicensePolicy) -> Filtered:
+    entries = _list_at(data, "entries")
+    identities = _served_identities(_dict_at(data, "target_resolution")) + [data.get("canonical_target")]
+    served_excluded = any(exclude.names(item) for item in identities)
+    clean = [] if served_excluded else [entry for entry in entries if not _entry_excluded(entry, exclude)]
+    kept = [entry for entry in clean if licenses.admits(entry)] if licenses.admits(data) else []
+    return OK, {**data, "entries": kept}, len(kept), len(entries) - len(clean), len(clean) - len(kept)
+
+
+_FILTERS: dict[str, Callable[[dict, Exclusions, LicensePolicy], Filtered]] = {
+    "example": _filter_example, "read": _filter_read, "search": _filter_search, "grep": _filter_grep,
+    "list": _filter_list,
+}
+
+
+def _filter(op: str, data: dict, exclude: Exclusions, licenses: LicensePolicy) -> Filtered:
+    """Layers (b) and (c), then the license policy over what is left."""
+    if op not in _FILTERS:
+        raise GitHitsError("unknown_operation", op)
+    return _FILTERS[op](data, exclude, licenses)
 
 
 def _hit_excluded(hit, exclude: Exclusions) -> bool:
