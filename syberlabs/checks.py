@@ -96,13 +96,82 @@ _PYTEST_FAILURE = re.compile(r"(?:FAILED|ERROR) [^\s(]")     # ``FAILED path::na
 _UNITTEST_FAILURE = re.compile(r"(?:FAIL|ERROR): \S")         # ``FAIL: name (module.Class.name)``
 _UNITTEST_SEPARATOR = re.compile(r"={20,}")                  # unittest prints a line of '=' before each one
 # ``not ok ... # TODO`` and ``# SKIP`` are not failures in TAP. The directive is looked for in the kept part of a
-# line and in the part past FAILURE_LINE_BYTES, which is not kept. The byte after the word must have arrived (a
-# following non-word byte), so ``# TODO`` cut from ``x`` by a chunk boundary is not taken for a directive; the end
-# of the line is a boundary too (``_end_line`` adds the newline).
+# line and in the part past FAILURE_LINE_BYTES, which is not kept (``_Directive``). The byte after the word must
+# have arrived and not be a word byte, so ``# TODO`` cut from ``x`` by a chunk boundary is not taken for a
+# directive; the end of the line is a boundary too (``_end_line`` feeds the newline).
 _TAP_DIRECTIVE_BYTES = re.compile(rb"#\s*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I)
-# Bytes carried from one discarded piece to the next, so a directive split across two pieces or across the kept
-# and discarded parts is still found. Longer than ``#``, a few spaces and the word.
-_DIRECTIVE_CARRY = 64
+# The end of a piece that may be the start of a directive: ``#``, a whitespace run of any length, and a prefix of
+# ``todo`` or ``skip`` (possibly the whole word, still waiting for the byte after it).
+_DIRECTIVE_PARTIAL = re.compile(rb"#\s*(t(?:o(?:d(?:o)?)?)?|s(?:k(?:i(?:p)?)?)?)?\Z", re.I)
+_SPACES = re.compile(rb"\s*")
+_WORD_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+class _Directive:
+    """Whether a TAP directive occurs in the not-kept part of one line, fed piece by piece, in constant memory.
+
+    The state between pieces is one of: idle (``word`` None); after ``#``, in a whitespace run of any length
+    (``word`` empty); ``matched`` bytes into ``todo`` or ``skip`` (``word`` that word), which with all four
+    matched waits for the byte after it. A directive is ``found`` when that byte is not a word byte. Inside a
+    piece the search is the compiled pattern; only a match cut by the piece's end is carried, as this state.
+    """
+
+    def __init__(self, before: bytes = b""):
+        self.found = False
+        self.word: bytes | None = None
+        self.matched = 0
+        self._partial(before, 0)  # the kept part of the line: a directive it ends in the middle of
+
+    def feed(self, piece: bytes) -> None:
+        if self.found or not piece:
+            return
+        start = self._resume(piece)
+        if start is None:
+            return
+        if _TAP_DIRECTIVE_BYTES.search(piece, start):
+            self.found = True
+        else:
+            self._partial(piece, start)
+
+    def _partial(self, piece: bytes, start: int) -> None:
+        cut = _DIRECTIVE_PARTIAL.search(piece, start)
+        if cut is None:
+            self.word = None
+            return
+        prefix = (cut.group(1) or b"").lower()
+        self.word = b"" if not prefix else b"todo" if prefix[:1] == b"t" else b"skip"
+        self.matched = len(prefix)
+
+    def _resume(self, piece: bytes) -> int | None:
+        """Carry the state through the start of ``piece``. The index to search from when the state fell back to
+        idle; None when the piece ended inside the state or a directive was found."""
+        if self.word is None:
+            return 0
+        at = 0
+        if self.word == b"":
+            at = _SPACES.match(piece).end()
+            if at == len(piece):
+                return None
+            first = piece[at:at + 1].lower()
+            if first not in (b"t", b"s"):
+                self.word = None
+                return at
+            self.word, self.matched = (b"todo" if first == b"t" else b"skip"), 0
+        while self.matched < len(self.word):
+            if at == len(piece):
+                return None
+            if piece[at:at + 1].lower() != self.word[self.matched:self.matched + 1]:
+                self.word = None
+                return at
+            self.matched += 1
+            at += 1
+        if at == len(piece):
+            return None
+        self.word = None
+        if piece[at] in _WORD_BYTES:
+            return at
+        self.found = True
+        return None
 
 
 class _Failures:
@@ -113,8 +182,8 @@ class _Failures:
     line of '=', which is how unittest introduces one, so a tool's own ``ERROR: ...`` message does not.
 
     Only the first ``FAILURE_LINE_BYTES`` of a line are kept. The rest of it is still searched for a TAP
-    ``# TODO`` or ``# SKIP`` directive, through a carry of ``_DIRECTIVE_CARRY`` bytes, so a long ``not ok``
-    line whose directive comes late is not counted as a failure.
+    ``# TODO`` or ``# SKIP`` directive by ``_Directive``, so a long ``not ok`` line whose directive comes late,
+    however it is split, is not counted as a failure.
     """
 
     def __init__(self):
@@ -122,9 +191,7 @@ class _Failures:
         self.count = 0
         self._line = bytearray()
         self._after_separator = False
-        self._overflow = False      # this line has more than FAILURE_LINE_BYTES
-        self._directive = False     # a TAP directive was seen in the part of this line that was not kept
-        self._carry = b""
+        self._rest: _Directive | None = None  # the directive search of this line's not-kept part, once it has one
 
     def feed(self, chunk: bytes) -> None:
         pieces = chunk.split(b"\n")
@@ -144,24 +211,19 @@ class _Failures:
         rest = piece[max(room, 0):]
         if not rest:
             return
-        if not self._overflow:
-            self._overflow = True
-            self._carry = bytes(self._line[-_DIRECTIVE_CARRY:])
-        self._scan(rest)
-
-    def _scan(self, rest: bytes) -> None:
-        window = self._carry + rest
-        if not self._directive and _TAP_DIRECTIVE_BYTES.search(window):
-            self._directive = True
-        self._carry = window[-_DIRECTIVE_CARRY:]
+        if self._rest is None:
+            self._rest = _Directive(bytes(self._line))
+        self._rest.feed(rest)
 
     def _end_line(self) -> None:
-        if self._overflow:
-            self._scan(b"\n")
-        # The kept part: whole, with its newline, when the line fitted; when it did not, the byte after it is in
-        # the carry, which ``_scan`` already searched, so a directive at its very end is judged there.
-        directive = self._directive or bool(_TAP_DIRECTIVE_BYTES.search(bytes(self._line) + (b"" if self._overflow else b"\n")))
-        self._overflow, self._directive, self._carry = False, False, b""
+        overflow = self._rest is not None
+        if overflow:
+            self._rest.feed(b"\n")  # the end of the line is the byte after a word that ended the line
+        # The kept part: whole, with its newline, when the line fitted; when it did not, a directive cut by its
+        # end was carried into ``_Directive`` and judged there.
+        directive = ((overflow and self._rest.found)
+                     or bool(_TAP_DIRECTIVE_BYTES.search(bytes(self._line) + (b"" if overflow else b"\n"))))
+        self._rest = None
         line = self._line.decode(errors="replace").strip()
         self._line.clear()
         after, self._after_separator = self._after_separator, bool(_UNITTEST_SEPARATOR.fullmatch(line))

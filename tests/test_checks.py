@@ -399,10 +399,57 @@ class FailureNames(unittest.TestCase):
             found = runner._Failures()
             for piece in line.split(b"|"):
                 found.feed(piece)
-                self.assertLessEqual(len(found._carry), 64)
                 self.assertLessEqual(len(found._line), keep)
+                if found._rest is not None:  # the state between feeds: a word and a count, never bytes of the line
+                    self.assertIn(found._rest.word, (None, b"", b"todo", b"skip"))
+                    self.assertLessEqual(found._rest.matched, 4)
             found.close()
             self.assertEqual(found.count, int(counted), line[:12] + b"..." + line[-16:])
+
+    def straddle_read(self, first_end: bytes, second: bytes):
+        """A ``not ok`` line whose first 65,536 bytes, one read of ``run_check``, end with ``first_end`` and whose
+        rest is ``second``; then a real failure. Returns the recorded preface."""
+        def write(path):
+            head = b"not ok 5 - "
+            with open(path, "wb") as out:
+                out.write(head + b"d" * (65536 - len(head) - len(first_end)) + first_end)
+                out.write(second + b"\nnot ok 6 - real failure\n# fail 1\n")
+        result, _ = self.run_output(None, binary=write)
+        return result["output_tail"].split("--- output tail ---\n", 1)[0]
+
+    def test_a_directive_with_a_hundred_spaces_across_the_read_boundary_is_found(self):
+        self.assertEqual(self.straddle_read(b"#" + b" " * 100, b"TODO later"), "failures:\nnot ok 6 - real failure\n")
+
+    def test_a_directive_with_seventy_thousand_spaces_across_two_reads_is_found(self):
+        """``#`` ends the first read; 70,000 spaces fill the second read and start the third; then ``SKIP``."""
+        self.assertEqual(self.straddle_read(b"#", b" " * 70_000 + b"SKIP"), "failures:\nnot ok 6 - real failure\n")
+
+    def test_a_directive_split_inside_its_word_at_the_read_boundary_is_found(self):
+        self.assertEqual(self.straddle_read(b"# TO", b"DO later"), "failures:\nnot ok 6 - real failure\n")
+
+    def test_the_streaming_directive_search_agrees_with_the_whole_line_pattern(self):
+        """Random lines of directive-like tokens, split at random points and kept to 16 bytes: a line counts as a
+        failure exactly when the pattern finds no directive in the whole line (seeded, so it is repeatable)."""
+        import random
+        rng = random.Random(186)
+        tokens = [b"#", b" ", b"  ", b"\t", b" " * 70, b"todo", b"TODO", b"To", b"do", b"skip", b"SK", b"ip", b"x", b"_",
+                  b"-", b"#x"]
+        with patch.object(runner, "FAILURE_LINE_BYTES", 16):
+            for _ in range(3000):
+                line = b"not ok 1 - " + b"".join(rng.choice(tokens) for _ in range(rng.randint(0, 14)))
+                cuts = sorted(rng.sample(range(1, len(line)), min(rng.randint(0, 4), len(line) - 1)))
+                found = runner._Failures()
+                for start, end in zip([0, *cuts], [*cuts, len(line)]):
+                    found.feed(line[start:end])
+                found.feed(b"\n")
+                expected = 0 if runner._TAP_DIRECTIVE_BYTES.search(line + b"\n") else 1
+                self.assertEqual(found.count, expected, (line, cuts))
+
+    def test_todo_followed_by_a_word_byte_across_the_read_boundary_is_not_a_directive(self):
+        """``# TODO`` ends the first read and ``x`` starts the next: ``# TODOx`` is no directive, so it is a failure."""
+        preface = self.straddle_read(b"# TODO", b"x is not a directive")
+        self.assertTrue(preface.startswith("failures:\nnot ok 5 - ddd"), preface[:80])
+        self.assertTrue(preface.endswith("\nnot ok 6 - real failure\n"), preface[-80:])
 
     def test_twenty_full_length_names_and_the_tail_still_fit(self):
         text = "".join(f"not ok {n} - " + "w" * 400 + "\n" for n in range(25)) + self.FILLER + "# fail 25\n"
