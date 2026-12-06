@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
+from typing import Any
 
 from syberlabs.canonical import digest
 from syberlabs.errors import Rejected
@@ -67,7 +69,7 @@ TAU_MIN = 0.05  # keeps every propensity positive (the overlap condition for cal
 # -- spec side: sectioned Markdown -> #154's spec object (owner decision 11, D2) ----------------------------------
 
 def spec_from_markdown(text: str, spec_id: str, capability: str, footprint_hint: list[str], *,
-                       author: dict | None = None, evidence_kinds: list[str] | None = None) -> dict:
+                       author: dict[str, Any] | None = None, evidence_kinds: list[str] | None = None) -> dict[str, Any]:
     """A sectioned Markdown spec (``## R1: requirement text`` then ``- given ... / when ... / then ...`` lines)
     becomes a draft #154 spec with one requirement per section. Scenario bullets of the form
     ``- given X, when Y, then Z`` become scenarios; other bullets are kept as free text scenarios."""
@@ -87,7 +89,7 @@ def spec_from_markdown(text: str, spec_id: str, capability: str, footprint_hint:
     return specmod.new_spec(spec_id, capability, requirements, footprint_hint, author=author)
 
 
-def _scenario(text: str) -> dict:
+def _scenario(text: str) -> dict[str, Any]:
     parts = re.split(r",\s*(?=when\b|then\b)", text, flags=re.IGNORECASE)
     if len(parts) == 3 and parts[0].lower().startswith("given"):
         return {"given": parts[0][5:].strip(), "when": parts[1][4:].strip(), "then": parts[2][4:].strip()}
@@ -96,8 +98,8 @@ def _scenario(text: str) -> dict:
 
 # -- the map -------------------------------------------------------------------------------------------------------
 
-def new_map(map_id: str, spec: dict, features: list[dict], *, base: str | None, author: dict,
-            uncovered: list[dict] | None = None, integration: str = "await_merge") -> dict:
+def new_map(map_id: str, spec: dict[str, Any], features: list[dict[str, Any]], *, base: str | None, author: dict[str, Any],
+            uncovered: list[dict[str, Any]] | None = None, integration: str = "await_merge") -> dict[str, Any]:
     """A map over ``spec`` as it is now. Validation is ``mapcheck``; this only assembles."""
     return {"schema": SCHEMA, "id": map_id,
             "spec_ref": {"spec_id": spec["spec_id"], "version": spec["version"], "spec_digest": specmod.spec_digest(spec)},
@@ -106,9 +108,9 @@ def new_map(map_id: str, spec: dict, features: list[dict], *, base: str | None, 
 
 
 def feature(fid: str, title: str, objective: str, *, req_ids: list[str], paths: list[str], depends_on: list[str] = (),
-            criteria: list[dict] | None = None, hidden_checks: list[str] = (), act_class: str = "R", size: str = "S",
-            overlaps: list[dict] = (), exclude: list[str] = (), max_files: int = 6, max_diff_bytes: int = 20_000,
-            new_dependencies: int = 0, needs_lookup: bool = False, disagreement: float = 0.0) -> dict:
+            criteria: list[dict[str, Any]] | None = None, hidden_checks: list[str] = (), act_class: str = "R", size: str = "S",
+            overlaps: list[dict[str, Any]] = (), exclude: list[str] = (), max_files: int = 6, max_diff_bytes: int = 20_000,
+            new_dependencies: int = 0, needs_lookup: bool = False, disagreement: float = 0.0) -> dict[str, Any]:
     return {"id": fid, "title": title, "objective": objective, "req_ids": list(req_ids), "depends_on": list(depends_on),
             "scope": {"paths": list(paths), "exclude": list(exclude), "max_files": max_files, "max_diff_bytes": max_diff_bytes},
             "overlaps": [dict(o) for o in overlaps], "act_class": act_class,
@@ -116,7 +118,7 @@ def feature(fid: str, title: str, objective: str, *, req_ids: list[str], paths: 
             "risk_inputs": {"new_dependencies": new_dependencies, "needs_lookup": needs_lookup, "disagreement": disagreement}}
 
 
-def degenerate_map(spec: dict, *, base: str | None, author: dict) -> dict:
+def degenerate_map(spec: dict[str, Any], *, base: str | None, author: dict[str, Any]) -> dict[str, Any]:
     """The map ``ticket_from_spec`` implies (D5): one feature per requirement, no dependencies, the spec's
     resolved footprint files as every feature's scope, scenarios as the shown criteria. Two requirements over
     one footprint therefore overlap; the degenerate map declares each overlap in requirement order."""
@@ -136,18 +138,18 @@ def degenerate_map(spec: dict, *, base: str | None, author: dict) -> dict:
     return new_map(f"{spec['spec_id']}.degenerate", spec, features, base=base, author=author)
 
 
-def _criterion_text(scenario: dict) -> str:
+def _criterion_text(scenario: dict[str, Any]) -> str:
     if "text" in scenario:
         return scenario["text"]
     return f"given {scenario.get('given', '')}, when {scenario.get('when', '')}, then {scenario.get('then', '')}"
 
 
-def map_digest(document: dict) -> str:
+def map_digest(document: dict[str, Any]) -> str:
     """The map without its approval, so approval is over exactly this digest."""
     return digest({k: v for k, v in document.items() if k != "approval"})
 
 
-def approve(document: dict, actor: dict) -> dict:
+def approve(document: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
     """The owner's approval (G1): a human actor over the map's digest. Any later edit of the map leaves the
     approval stale, and ``approved`` says so. This records; it does not decide that the map is good."""
     if not isinstance(actor, dict) or actor.get("kind") != "human" or not actor.get("id"):
@@ -156,7 +158,7 @@ def approve(document: dict, actor: dict) -> dict:
     return document["approval"]
 
 
-def approved(document: dict) -> bool:
+def approved(document: dict[str, Any]) -> bool:
     approval = document.get("approval")
     return (isinstance(approval, dict) and approval.get("digest") == map_digest(document)
             and isinstance(approval.get("actor"), dict) and approval["actor"].get("kind") == "human"
@@ -183,7 +185,7 @@ def path_intersects(a: str, b: str) -> bool:
     return ad == bd or bd.startswith(ad + "/") or ad.startswith(bd + "/")
 
 
-def scope_intersection(f: dict, g: dict) -> list[str]:
+def scope_intersection(f: dict[str, Any], g: dict[str, Any]) -> list[str]:
     out = set()
     for p in f["scope"]["paths"]:
         for q in g["scope"]["paths"]:
@@ -192,16 +194,10 @@ def scope_intersection(f: dict, g: dict) -> list[str]:
     return sorted(out)
 
 
-def mapcheck(document: dict, spec: dict) -> list[str]:
-    """Every finding, as strings. Empty means the map may be compiled. Order: shape, then graph, then coverage,
-    then conflicts, then approval. A shape finding stops the deeper checks, which would only cascade."""
-    findings: list[str] = []
-    note = findings.append
-    if not isinstance(document, dict):
-        return ["map: not a JSON object"]
-    missing, extra = MAP_FIELDS - set(document), set(document) - MAP_FIELDS
-    if missing or extra:
-        return [f"map: missing {sorted(missing)} unknown {sorted(extra)}"]
+Note = Callable[[str], None]
+
+
+def _header_findings(document: dict[str, Any], spec: dict[str, Any], note: Note) -> None:
     if document["schema"] != SCHEMA:
         note(f"map.schema must be {SCHEMA!r}")
     if not isinstance(document["id"], str) or not document["id"].strip():
@@ -221,6 +217,214 @@ def mapcheck(document: dict, spec: dict) -> list[str]:
         note("map.author must be {kind: human|model|command, id}")
     if document["integration"] not in INTEGRATIONS:
         note(f"map.integration must be one of {INTEGRATIONS}")
+
+
+def _feature_id(index: int, item: object, ids: list[str], note: Note) -> str | None:
+    """The feature's id when its shape lets the deeper checks run; a finding and None otherwise."""
+    where = f"feature[{index}]"
+    if not isinstance(item, dict):
+        note(f"{where}: not an object")
+        return None
+    missing, extra = FEATURE_FIELDS - set(item), set(item) - FEATURE_FIELDS
+    if missing or extra:
+        note(f"{where}: missing {sorted(missing)} unknown {sorted(extra)}")
+        return None
+    fid = item["id"]
+    if not (isinstance(fid, str) and _FID.match(fid)):
+        note(f"{where}: bad id {fid!r} (F1..F999)")
+        return None
+    if fid in ids:
+        note(f"{where}: duplicate id {fid}")
+    return fid
+
+
+def _nonempty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _trace_findings(fid: str, item: dict[str, Any], req_ids: list[str], note: Note) -> None:
+    if not (_nonempty_text(item["title"]) and _nonempty_text(item["objective"])):
+        note(f"{fid}: title and objective must be non-empty strings")
+    if not (isinstance(item["req_ids"], list) and item["req_ids"]):
+        note(f"{fid}: req_ids must name at least one spec requirement (every feature traces to a section)")
+    else:
+        for rid in item["req_ids"]:
+            if rid not in req_ids:
+                note(f"{fid}: req_ids names unknown requirement {rid!r}")
+    depends_on = item["depends_on"]
+    if not (isinstance(depends_on, list) and all(isinstance(x, str) for x in depends_on)):
+        note(f"{fid}: depends_on must be a list of feature ids")
+    elif len(set(depends_on)) != len(depends_on) or fid in depends_on:
+        note(f"{fid}: depends_on repeats an id or names itself")
+
+
+def _scope_findings(fid: str, scope: object, note: Note) -> None:
+    if not (isinstance(scope, dict) and set(scope) == {"paths", "exclude", "max_files", "max_diff_bytes"}):
+        note(f"{fid}: scope must be exactly {{paths, exclude, max_files, max_diff_bytes}}")
+        return
+    paths = scope["paths"]
+    if not (isinstance(paths, list) and paths and all(_nonempty_text(p) for p in paths)):
+        note(f"{fid}: scope.paths must be a non-empty list of strings")
+    elif any(p.startswith("/") or ".." in p.split("/") or p.strip() in (".", "./") for p in paths):
+        note(f"{fid}: scope.paths must be repository-relative, without '..', and not the whole tree")
+    if not (isinstance(scope["exclude"], list) and all(isinstance(p, str) for p in scope["exclude"])):
+        note(f"{fid}: scope.exclude must be a list of strings")
+    for key, ceiling in (("max_files", MAX_FILES_CEILING), ("max_diff_bytes", MAX_DIFF_BYTES_CEILING)):
+        value = scope[key]
+        if type(value) is not int or not 1 <= value <= ceiling:
+            note(f"{fid}: scope.{key} must be an int 1..{ceiling} (size check)")
+
+
+def _overlap_shape(overlap: object) -> bool:
+    return (isinstance(overlap, dict) and set(overlap) == {"with", "paths", "order"} and isinstance(overlap["with"], str)
+            and isinstance(overlap["paths"], list) and isinstance(overlap["order"], str))
+
+
+def _overlap_findings(fid: str, overlaps: object, note: Note) -> None:
+    if not isinstance(overlaps, list):
+        note(f"{fid}: overlaps must be a list")
+        return
+    for overlap in overlaps:
+        if not _overlap_shape(overlap):
+            note(f"{fid}: overlap entries must be exactly {{with, paths, order}}")
+        elif overlap["order"] not in (f"{fid}_first", f"{overlap['with']}_first"):
+            note(f"{fid}: overlap with {overlap['with']} has order {overlap['order']!r}; it must be '{fid}_first' or '{overlap['with']}_first'")
+
+
+def _criterion_findings(fid: str, criterion: object, seen: set[str], note: Note) -> None:
+    if not (isinstance(criterion, dict) and set(criterion) == {"id", "text", "kind"}):
+        note(f"{fid}: criterion fields must be exactly id, text, kind")
+        return
+    cid = criterion["id"]
+    if not (isinstance(cid, str) and re.match(rf"^{re.escape(fid)}\.c[0-9]+$", cid)) or cid in seen:
+        note(f"{fid}: bad or duplicate criterion id {criterion.get('id')!r}")
+    seen.add(cid)
+    if not _nonempty_text(criterion["text"]):
+        note(f"{fid}: criterion {cid} has empty text")
+    if criterion["kind"] not in ("test", "judgment"):
+        note(f"{fid}: criterion {cid} kind must be test or judgment")
+
+
+def _criteria_findings(fid: str, criteria: object, note: Note) -> None:
+    if not (isinstance(criteria, list) and 1 <= len(criteria) <= MAX_CRITERIA):
+        note(f"{fid}: criteria must be a list of 1..{MAX_CRITERIA} (what the builder is shown)")
+        return
+    seen: set[str] = set()
+    for criterion in criteria:
+        _criterion_findings(fid, criterion, seen, note)
+
+
+def _hidden_findings(fid: str, hidden: object, check_names: dict[str, str], note: Note) -> None:
+    if not (isinstance(hidden, list) and all(isinstance(h, str) and _CHECK.match(h) for h in hidden)):
+        note(f"{fid}: hidden_checks must be a list of check names (names only; the checks stay with the host)")
+        return
+    for name in hidden:
+        if name in check_names and check_names[name] != fid:
+            note(f"{fid}: hidden check {name!r} is also named by {check_names[name]}")
+        check_names.setdefault(name, fid)
+
+
+def _risk_ok(risk: object) -> bool:
+    if not (isinstance(risk, dict) and set(risk) == {"new_dependencies", "needs_lookup", "disagreement"}):
+        return False
+    dependencies, disagreement = risk["new_dependencies"], risk["disagreement"]
+    return (type(dependencies) is int and dependencies >= 0 and isinstance(risk["needs_lookup"], bool)
+            and isinstance(disagreement, (int, float)) and not isinstance(disagreement, bool)
+            and math.isfinite(disagreement) and 0 <= disagreement <= 1)
+
+
+def _feature_findings(fid: str, item: dict[str, Any], req_ids: list[str], check_names: dict[str, str], note: Note) -> None:
+    _trace_findings(fid, item, req_ids, note)
+    _scope_findings(fid, item["scope"], note)
+    _overlap_findings(fid, item["overlaps"], note)
+    if item["act_class"] not in ACT_CLASSES:
+        note(f"{fid}: act_class must be one of {ACT_CLASSES}")
+    _criteria_findings(fid, item["criteria"], note)
+    _hidden_findings(fid, item["hidden_checks"], check_names, note)
+    if item["size"] not in SIZES:
+        note(f"{fid}: size must be S, M or L")
+    if not _risk_ok(item["risk_inputs"]):
+        note(f"{fid}: risk_inputs must be {{new_dependencies: int >= 0, needs_lookup: bool, disagreement: 0..1}}")
+
+
+def _reference_findings(features: list[dict[str, Any]], by_id: dict[str, dict], note: Note) -> None:
+    for item in features:
+        for dep in item["depends_on"]:
+            if dep not in by_id:
+                note(f"{item['id']}: depends_on names unknown feature {dep!r}")
+        for overlap in item["overlaps"]:
+            if overlap["with"] not in by_id or overlap["with"] == item["id"]:
+                note(f"{item['id']}: overlap names unknown feature {overlap['with']!r}")
+
+
+def _uncovered_entry_ok(entry: object, req_ids: list[str]) -> bool:
+    return (isinstance(entry, dict) and set(entry) == {"req_id", "reason"} and entry["req_id"] in req_ids
+            and _nonempty_text(entry["reason"]))
+
+
+def _coverage_findings(uncovered: object, features: list[dict[str, Any]], req_ids: list[str], note: Note) -> None:
+    """Every requirement is traced by a feature or listed as uncovered with a reason, never both."""
+    listed = set()
+    if not isinstance(uncovered, list):
+        note("uncovered must be a list")
+    else:
+        for entry in uncovered:
+            if _uncovered_entry_ok(entry, req_ids):
+                listed.add(entry["req_id"])
+            else:
+                note(f"uncovered entry {entry!r} must be {{req_id: <spec requirement>, reason: <non-empty>}}")
+    for rid in req_ids:
+        covered = sorted(f["id"] for f in features if rid in f["req_ids"])
+        if not covered and rid not in listed:
+            note(f"requirement {rid} is covered by no feature and is not listed as uncovered")
+        if covered and rid in listed:
+            note(f"requirement {rid} is both covered ({covered}) and listed as uncovered")
+
+
+def _pair_findings(a: dict[str, Any], b: dict[str, Any], ancestors_: dict[str, set[str]], note: Note) -> None:
+    """An intersection must be declared, with one order that does not contradict the DAG."""
+    aid, bid = a["id"], b["id"]
+    intersection = scope_intersection(a, b)
+    declared = [o for o in a["overlaps"] if o["with"] == bid] + [o for o in b["overlaps"] if o["with"] == aid]
+    if intersection and not declared:
+        note(f"scope conflict: {aid} and {bid} both claim {intersection} and declare no overlap")
+    if declared and not intersection:
+        note(f"{aid} and {bid} declare an overlap but their scopes do not intersect")
+    orders = {o["order"] for o in declared}
+    if len(orders) > 1:
+        note(f"{aid} and {bid} declare contradictory overlap orders {sorted(orders)}")
+        return
+    if not orders or not ancestors_:
+        return
+    first = next(iter(orders))[: -len("_first")]
+    second = bid if first == aid else aid
+    if second in ancestors_.get(first, set()):
+        note(f"overlap order {first}_first contradicts depends_on ({first} depends on {second})")
+
+
+def _graph_findings(document: dict[str, Any], features: list[dict[str, Any]], req_ids: list[str], note: Note) -> None:
+    deps = {f["id"]: list(f["depends_on"]) for f in features}
+    cycle = find_cycle(deps)
+    if cycle:
+        note("depends_on has a cycle: " + " -> ".join(cycle))
+    _coverage_findings(document["uncovered"], features, req_ids, note)
+    ancestors_ = ancestors(deps) if not cycle else {}
+    for i, a in enumerate(features):
+        for b in features[i + 1:]:
+            _pair_findings(a, b, ancestors_, note)
+
+
+def mapcheck(document: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """Every finding, as strings. Empty means the map may be compiled. Order: shape, then graph, then coverage,
+    then conflicts, then approval. A shape finding stops the deeper checks, which would only cascade."""
+    findings: list[str] = []
+    note = findings.append
+    if not isinstance(document, dict):
+        return ["map: not a JSON object"]
+    missing, extra = MAP_FIELDS - set(document), set(document) - MAP_FIELDS
+    if missing or extra:
+        return [f"map: missing {sorted(missing)} unknown {sorted(extra)}"]
+    _header_findings(document, spec, note)
     features = document["features"]
     if not (isinstance(features, list) and MIN_FEATURES <= len(features) <= MAX_FEATURES):
         note(f"features must be a list of {MIN_FEATURES}..{MAX_FEATURES}")
@@ -229,147 +433,17 @@ def mapcheck(document: dict, spec: dict) -> list[str]:
     ids: list[str] = []
     check_names: dict[str, str] = {}
     for index, item in enumerate(features):
-        where = f"feature[{index}]"
-        if not isinstance(item, dict):
-            note(f"{where}: not an object")
-            continue
-        missing, extra = FEATURE_FIELDS - set(item), set(item) - FEATURE_FIELDS
-        if missing or extra:
-            note(f"{where}: missing {sorted(missing)} unknown {sorted(extra)}")
-            continue
-        fid = item["id"]
-        if not (isinstance(fid, str) and _FID.match(fid)):
-            note(f"{where}: bad id {fid!r} (F1..F999)")
-            continue
-        if fid in ids:
-            note(f"{where}: duplicate id {fid}")
-        ids.append(fid)
-        where = fid
-        if not (isinstance(item["title"], str) and item["title"].strip() and isinstance(item["objective"], str) and item["objective"].strip()):
-            note(f"{where}: title and objective must be non-empty strings")
-        if not (isinstance(item["req_ids"], list) and item["req_ids"]):
-            note(f"{where}: req_ids must name at least one spec requirement (every feature traces to a section)")
-        else:
-            for rid in item["req_ids"]:
-                if rid not in req_ids:
-                    note(f"{where}: req_ids names unknown requirement {rid!r}")
-        if not (isinstance(item["depends_on"], list) and all(isinstance(x, str) for x in item["depends_on"])):
-            note(f"{where}: depends_on must be a list of feature ids")
-        elif len(set(item["depends_on"])) != len(item["depends_on"]) or fid in item["depends_on"]:
-            note(f"{where}: depends_on repeats an id or names itself")
-        scope = item["scope"]
-        if not (isinstance(scope, dict) and set(scope) == {"paths", "exclude", "max_files", "max_diff_bytes"}):
-            note(f"{where}: scope must be exactly {{paths, exclude, max_files, max_diff_bytes}}")
-        else:
-            paths = scope["paths"]
-            if not (isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip() for p in paths)):
-                note(f"{where}: scope.paths must be a non-empty list of strings")
-            elif any(p.startswith("/") or ".." in p.split("/") or p.strip() in (".", "./") for p in paths):
-                note(f"{where}: scope.paths must be repository-relative, without '..', and not the whole tree")
-            if not (isinstance(scope["exclude"], list) and all(isinstance(p, str) for p in scope["exclude"])):
-                note(f"{where}: scope.exclude must be a list of strings")
-            for key, ceiling in (("max_files", MAX_FILES_CEILING), ("max_diff_bytes", MAX_DIFF_BYTES_CEILING)):
-                value = scope[key]
-                if type(value) is not int or not 1 <= value <= ceiling:
-                    note(f"{where}: scope.{key} must be an int 1..{ceiling} (size check)")
-        if not isinstance(item["overlaps"], list):
-            note(f"{where}: overlaps must be a list")
-        else:
-            for overlap in item["overlaps"]:
-                if not (isinstance(overlap, dict) and set(overlap) == {"with", "paths", "order"} and isinstance(overlap["with"], str)
-                        and isinstance(overlap["paths"], list) and isinstance(overlap["order"], str)):
-                    note(f"{where}: overlap entries must be exactly {{with, paths, order}}")
-                elif overlap["order"] not in (f"{fid}_first", f"{overlap['with']}_first"):
-                    note(f"{where}: overlap with {overlap['with']} has order {overlap['order']!r}; it must be '{fid}_first' or '{overlap['with']}_first'")
-        if item["act_class"] not in ACT_CLASSES:
-            note(f"{where}: act_class must be one of {ACT_CLASSES}")
-        criteria = item["criteria"]
-        if not (isinstance(criteria, list) and 1 <= len(criteria) <= MAX_CRITERIA):
-            note(f"{where}: criteria must be a list of 1..{MAX_CRITERIA} (what the builder is shown)")
-        else:
-            seen = set()
-            for criterion in criteria:
-                if not (isinstance(criterion, dict) and set(criterion) == {"id", "text", "kind"}):
-                    note(f"{where}: criterion fields must be exactly id, text, kind")
-                    continue
-                if not (isinstance(criterion["id"], str) and re.match(rf"^{re.escape(fid)}\.c[0-9]+$", criterion["id"])) or criterion["id"] in seen:
-                    note(f"{where}: bad or duplicate criterion id {criterion.get('id')!r}")
-                seen.add(criterion["id"])
-                if not (isinstance(criterion["text"], str) and criterion["text"].strip()):
-                    note(f"{where}: criterion {criterion['id']} has empty text")
-                if criterion["kind"] not in ("test", "judgment"):
-                    note(f"{where}: criterion {criterion['id']} kind must be test or judgment")
-        hidden = item["hidden_checks"]
-        if not (isinstance(hidden, list) and all(isinstance(h, str) and _CHECK.match(h) for h in hidden)):
-            note(f"{where}: hidden_checks must be a list of check names (names only; the checks stay with the host)")
-        else:
-            for name in hidden:
-                if name in check_names and check_names[name] != fid:
-                    note(f"{where}: hidden check {name!r} is also named by {check_names[name]}")
-                check_names.setdefault(name, fid)
-        if item["size"] not in SIZES:
-            note(f"{where}: size must be S, M or L")
-        risk = item["risk_inputs"]
-        if not (isinstance(risk, dict) and set(risk) == {"new_dependencies", "needs_lookup", "disagreement"}
-                and type(risk["new_dependencies"]) is int and risk["new_dependencies"] >= 0
-                and isinstance(risk["needs_lookup"], bool)
-                and isinstance(risk["disagreement"], (int, float)) and not isinstance(risk["disagreement"], bool)
-                and math.isfinite(risk["disagreement"]) and 0 <= risk["disagreement"] <= 1):
-            note(f"{where}: risk_inputs must be {{new_dependencies: int >= 0, needs_lookup: bool, disagreement: 0..1}}")
+        fid = _feature_id(index, item, ids, note)
+        if fid is not None:
+            ids.append(fid)
+            _feature_findings(fid, item, req_ids, check_names, note)
     if findings:
         return findings
-    by_id = {f["id"]: f for f in features}
-    for item in features:
-        for dep in item["depends_on"]:
-            if dep not in by_id:
-                note(f"{item['id']}: depends_on names unknown feature {dep!r}")
-        for overlap in item["overlaps"]:
-            if overlap["with"] not in by_id or overlap["with"] == item["id"]:
-                note(f"{item['id']}: overlap names unknown feature {overlap['with']!r}")
+    _reference_findings(features, {f["id"]: f for f in features}, note)
     if findings:
         return findings
-    deps = {f["id"]: list(f["depends_on"]) for f in features}
-    cycle = find_cycle(deps)
-    if cycle:
-        note("depends_on has a cycle: " + " -> ".join(cycle))
-    # coverage: every requirement is traced by a feature or listed as uncovered with a reason, never both
-    uncovered = document["uncovered"]
-    listed = set()
-    if not isinstance(uncovered, list):
-        note("uncovered must be a list")
-    else:
-        for entry in uncovered:
-            if not (isinstance(entry, dict) and set(entry) == {"req_id", "reason"} and entry["req_id"] in req_ids
-                    and isinstance(entry["reason"], str) and entry["reason"].strip()):
-                note(f"uncovered entry {entry!r} must be {{req_id: <spec requirement>, reason: <non-empty>}}")
-            else:
-                listed.add(entry["req_id"])
-    covered = {rid: sorted(f["id"] for f in features if rid in f["req_ids"]) for rid in req_ids}
-    for rid in req_ids:
-        if not covered[rid] and rid not in listed:
-            note(f"requirement {rid} is covered by no feature and is not listed as uncovered")
-        if covered[rid] and rid in listed:
-            note(f"requirement {rid} is both covered ({covered[rid]}) and listed as uncovered")
-    # conflicts: an intersection must be declared, with one order that does not contradict the DAG
-    ancestors_ = ancestors(deps) if not cycle else {}
-    for i, a in enumerate(ids):
-        for b in ids[i + 1:]:
-            intersection = scope_intersection(by_id[a], by_id[b])
-            declared = ([o for o in by_id[a]["overlaps"] if o["with"] == b] + [o for o in by_id[b]["overlaps"] if o["with"] == a])
-            if intersection and not declared:
-                note(f"scope conflict: {a} and {b} both claim {intersection} and declare no overlap")
-            if declared and not intersection:
-                note(f"{a} and {b} declare an overlap but their scopes do not intersect")
-            orders = {o["order"] for o in declared}
-            if len(orders) > 1:
-                note(f"{a} and {b} declare contradictory overlap orders {sorted(orders)}")
-            elif orders and ancestors_:
-                first = next(iter(orders))[: -len("_first")]
-                second = b if first == a else a
-                if second in ancestors_.get(first, set()):
-                    note(f"overlap order {first}_first contradicts depends_on ({first} depends on {second})")
-    approval = document["approval"]
-    if approval is not None and not approved(document):
+    _graph_findings(document, features, req_ids, note)
+    if document["approval"] is not None and not approved(document):
         note("approval is present but stale or not by a human: it does not cover this map's digest")
     return findings
 
@@ -421,7 +495,7 @@ def ancestors(deps: dict[str, list[str]]) -> dict[str, set[str]]:
 
 # -- task graph -----------------------------------------------------------------------------------------------------
 
-def taskgraph(document: dict) -> dict:
+def taskgraph(document: dict[str, Any]) -> dict[str, Any]:
     """Critical path (forward and backward pass over size durations), total work and the work/critical-path
     ratio (the most concurrency that can pay), Dilworth width with one maximum antichain (bipartite matching
     and Koenig's construction), topological levels, slack, and the conflict graph of scope intersections."""
@@ -524,7 +598,7 @@ def _max_antichain(ids: list[str], anc: dict[str, set[str]]) -> list[str]:
 
 # -- risk and the verification plan ---------------------------------------------------------------------------------
 
-def risk_inputs(item: dict, graph: dict) -> dict:
+def risk_inputs(item: dict[str, Any], graph: dict[str, Any]) -> dict[str, Any]:
     """The seven standardized inputs in [0, 1], all computable by code from the map and the graph."""
     scope = item["scope"]
     n = graph["features"]
@@ -539,7 +613,7 @@ def risk_inputs(item: dict, graph: dict) -> dict:
             "uncovered": round(1 - mechanical / len(criteria), 4) if criteria else 1.0}
 
 
-def risk_score(inputs: dict, weights: dict = WEIGHTS) -> float:
+def risk_score(inputs: dict[str, Any], weights: dict[str, Any] = WEIGHTS) -> float:
     return round(sum(weights[k] * inputs[k] for k in weights), 4)
 
 
@@ -568,8 +642,8 @@ def ladder(units: int) -> list[str]:
     return rungs
 
 
-def risk_plan(document: dict, graph: dict | None = None, *, budget: int | None = None, tau: float = 1.0,
-              weights: dict = WEIGHTS) -> dict:
+def risk_plan(document: dict[str, Any], graph: dict[str, Any] | None = None, *, budget: int | None = None, tau: float = 1.0,
+              weights: dict[str, Any] = WEIGHTS) -> dict[str, Any]:
     """Standardized risk scores and the softmax allocation of ``budget`` extra verification units above the floor.
 
     ``z_i = (r_i - mean) / sd`` so tau is in standard deviations of this map's spread (a map whose raw scores
@@ -607,8 +681,8 @@ def risk_plan(document: dict, graph: dict | None = None, *, budget: int | None =
 
 # -- compile: one feature -> one ticket (D5) -------------------------------------------------------------------------
 
-def compile_ticket(document: dict, item: dict, spec: dict, *, human_owner: str, baseline_run: str | None = None,
-                   space: dict | None = None) -> dict:
+def compile_ticket(document: dict[str, Any], item: dict[str, Any], spec: dict[str, Any], *, human_owner: str, baseline_run: str | None = None,
+                   space: dict[str, Any] | None = None) -> dict[str, Any]:
     """The work order of one feature in ``ticket_from_spec``'s shape. ``human_owner`` is mandatory: agents are
     delegated to, a person stays accountable. ``rubric_digest`` covers the hidden-check names the host holds;
     the checks' content is never in the ticket, which a builder may read. With a Space graph the footprint's
@@ -644,8 +718,8 @@ def compile_ticket(document: dict, item: dict, spec: dict, *, human_owner: str, 
     }
 
 
-def compile_tickets(document: dict, spec: dict, *, human_owner: str, baseline_run: str | None = None,
-                    space: dict | None = None) -> list[dict]:
+def compile_tickets(document: dict[str, Any], spec: dict[str, Any], *, human_owner: str, baseline_run: str | None = None,
+                    space: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Every feature, in map order. Refuses a map that fails ``mapcheck``."""
     findings = mapcheck(document, spec)
     if findings:
