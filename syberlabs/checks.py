@@ -92,10 +92,17 @@ MAX_FAILURE_CHARS = 200
 # costs this much memory however long it is.
 FAILURE_LINE_BYTES = 1024
 _TAP_FAILURE = re.compile(r"not ok\b")                      # TAP and node:test: ``not ok 3 - name``
-_TAP_DIRECTIVE = re.compile(r"#\s*(?:todo|skip)\b", re.I)    # ``not ok ... # TODO`` is not a failure in TAP
 _PYTEST_FAILURE = re.compile(r"(?:FAILED|ERROR) [^\s(]")     # ``FAILED path::name``; not unittest's ``FAILED (``
 _UNITTEST_FAILURE = re.compile(r"(?:FAIL|ERROR): \S")         # ``FAIL: name (module.Class.name)``
 _UNITTEST_SEPARATOR = re.compile(r"={20,}")                  # unittest prints a line of '=' before each one
+# ``not ok ... # TODO`` and ``# SKIP`` are not failures in TAP. The directive is looked for in the kept part of a
+# line and in the part past FAILURE_LINE_BYTES, which is not kept. The byte after the word must have arrived (a
+# following non-word byte), so ``# TODO`` cut from ``x`` by a chunk boundary is not taken for a directive; the end
+# of the line is a boundary too (``_end_line`` adds the newline).
+_TAP_DIRECTIVE_BYTES = re.compile(rb"#\s*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I)
+# Bytes carried from one discarded piece to the next, so a directive split across two pieces or across the kept
+# and discarded parts is still found. Longer than ``#``, a few spaces and the word.
+_DIRECTIVE_CARRY = 64
 
 
 class _Failures:
@@ -104,6 +111,10 @@ class _Failures:
     ``names`` holds the first ``MAX_FAILURES`` matching lines, stripped and cut to ``MAX_FAILURE_CHARS``;
     ``count`` is how many matched in all. A unittest ``FAIL:`` or ``ERROR:`` line counts only right after a
     line of '=', which is how unittest introduces one, so a tool's own ``ERROR: ...`` message does not.
+
+    Only the first ``FAILURE_LINE_BYTES`` of a line are kept. The rest of it is still searched for a TAP
+    ``# TODO`` or ``# SKIP`` directive, through a carry of ``_DIRECTIVE_CARRY`` bytes, so a long ``not ok``
+    line whose directive comes late is not counted as a failure.
     """
 
     def __init__(self):
@@ -111,6 +122,9 @@ class _Failures:
         self.count = 0
         self._line = bytearray()
         self._after_separator = False
+        self._overflow = False      # this line has more than FAILURE_LINE_BYTES
+        self._directive = False     # a TAP directive was seen in the part of this line that was not kept
+        self._carry = b""
 
     def feed(self, chunk: bytes) -> None:
         pieces = chunk.split(b"\n")
@@ -127,13 +141,32 @@ class _Failures:
         room = FAILURE_LINE_BYTES - len(self._line)
         if room > 0:
             self._line += piece[:room]
+        rest = piece[max(room, 0):]
+        if not rest:
+            return
+        if not self._overflow:
+            self._overflow = True
+            self._carry = bytes(self._line[-_DIRECTIVE_CARRY:])
+        self._scan(rest)
+
+    def _scan(self, rest: bytes) -> None:
+        window = self._carry + rest
+        if not self._directive and _TAP_DIRECTIVE_BYTES.search(window):
+            self._directive = True
+        self._carry = window[-_DIRECTIVE_CARRY:]
 
     def _end_line(self) -> None:
+        if self._overflow:
+            self._scan(b"\n")
+        # The kept part: whole, with its newline, when the line fitted; when it did not, the byte after it is in
+        # the carry, which ``_scan`` already searched, so a directive at its very end is judged there.
+        directive = self._directive or bool(_TAP_DIRECTIVE_BYTES.search(bytes(self._line) + (b"" if self._overflow else b"\n")))
+        self._overflow, self._directive, self._carry = False, False, b""
         line = self._line.decode(errors="replace").strip()
         self._line.clear()
         after, self._after_separator = self._after_separator, bool(_UNITTEST_SEPARATOR.fullmatch(line))
-        if ((_TAP_FAILURE.match(line) and not _TAP_DIRECTIVE.search(line)) or _PYTEST_FAILURE.match(line)
-                or (after and _UNITTEST_FAILURE.match(line))):
+        if ((_TAP_FAILURE.match(line) and not directive)
+                or _PYTEST_FAILURE.match(line) or (after and _UNITTEST_FAILURE.match(line))):
             self.count += 1
             if len(self.names) < MAX_FAILURES:
                 self.names.append(line if len(line) <= MAX_FAILURE_CHARS else line[:MAX_FAILURE_CHARS - 3] + "...")
@@ -150,6 +183,17 @@ def _with_failures(tail: str, names: list[str], count: int) -> str:
     preface = ("\n".join(lines) + "\n--- output tail ---\n")[:MAX_TAIL_CHARS]
     room = MAX_TAIL_CHARS - len(preface)
     return preface + (tail[-room:] if room > 0 else "")
+
+
+def failure_names(tail: str) -> list[str]:
+    """The lines of a recorded tail's ``failures:`` preface: the failure lines, then ``... and N more`` when
+    some were left out. ``[]`` for a tail without one. Bounded whatever the tail holds: at most
+    ``MAX_FAILURES`` failure lines and the count line, each at most ``MAX_FAILURE_CHARS`` characters."""
+    if not tail.startswith("failures:\n") or "\n--- output tail ---\n" not in tail:
+        return []
+    lines = tail[len("failures:\n"):tail.index("\n--- output tail ---\n")].split("\n")
+    more = [lines.pop()] if lines and lines[-1].startswith("... and ") else []
+    return [line[:MAX_FAILURE_CHARS] for line in lines[:MAX_FAILURES] + more]
 
 
 def _environment(home: Path, candidate: str, base: str | None = None) -> dict:

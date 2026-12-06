@@ -363,6 +363,46 @@ class FailureNames(unittest.TestCase):
         found.close()
         self.assertEqual((len(found.names), found.count), (runner.MAX_FAILURES, 10_000))
 
+    def test_a_todo_or_skip_directive_past_the_kept_bytes_is_not_a_failure(self):
+        """The directive of a long ``not ok`` line can come after the 1,024 bytes the collector keeps."""
+        late = runner.FAILURE_LINE_BYTES + 500
+        text = ("not ok 5 - " + "d" * late + " # TODO later\n"
+                + "not ok 6 - " + "s" * (3 * late) + " # skip flaky on Windows\n"
+                + "not ok 7 - real failure\n" + self.FILLER + "# fail 1\n")
+        result, _ = self.run_output(text)
+        self.assertEqual(result["output_tail"].split("--- output tail ---\n", 1)[0], "failures:\nnot ok 7 - real failure\n")
+
+    def test_a_directive_split_across_a_chunk_boundary_is_found(self):
+        """Through run_check, ``# TO`` ends the first 65,536-byte read and ``DO`` starts the next."""
+        def straddle(path):
+            head = b"not ok 5 - "
+            with open(path, "wb") as out:
+                out.write(head + b"d" * (65536 - len(head) - len(b"# TO")) + b"# TO")
+                out.write(b"DO later\nnot ok 6 - real failure\n# fail 1\n")
+        result, _ = self.run_output(None, binary=straddle)
+        self.assertEqual(result["output_tail"].split("--- output tail ---\n", 1)[0], "failures:\nnot ok 6 - real failure\n")
+
+    def test_the_directive_carry_at_the_kept_boundary_and_between_feeds(self):
+        keep = runner.FAILURE_LINE_BYTES
+        cases = {
+            # split between the kept part and the discarded part: a directive
+            b"not ok 1 - " + b"k" * (keep - 11 - 4) + b"# TO" + b"DO\n": False,
+            # the kept part ends with a whole ``# TODO`` and the discarded part goes on with a word byte: no directive
+            b"not ok 2 - " + b"k" * (keep - 11 - 6) + b"# TODO" + b"x and more\n": True,
+            # past the kept part, ``# TODO`` then ``x`` in the next feed: no directive
+            b"not ok 3 - " + b"k" * (keep + 100) + b" # TODO" + b"|" + b"xyz\n": True,
+            # past the kept part, ``# SK`` in one feed and ``IP`` in the next: a directive
+            b"not ok 4 - " + b"k" * (keep + 100) + b" # SK" + b"|" + b"IP slow\n": False,
+        }
+        for line, counted in cases.items():
+            found = runner._Failures()
+            for piece in line.split(b"|"):
+                found.feed(piece)
+                self.assertLessEqual(len(found._carry), 64)
+                self.assertLessEqual(len(found._line), keep)
+            found.close()
+            self.assertEqual(found.count, int(counted), line[:12] + b"..." + line[-16:])
+
     def test_twenty_full_length_names_and_the_tail_still_fit(self):
         text = "".join(f"not ok {n} - " + "w" * 400 + "\n" for n in range(25)) + self.FILLER + "# fail 25\n"
         result, whole = self.run_output(text)
@@ -425,6 +465,62 @@ class Console(Fixture):
         self.assertEqual(code, 1)
         self.assertIn("tests output (tail)", shown)
         self.assertIn("? 2 passed, 1 failed", shown)
+
+    def run_check_command(self, script, *extra):
+        self.commit()
+        contract = self.contract({"tests": {"argv": [PY, "-c", script]}})
+        kit = self.kit(contract)
+        thread = kit.start("Touch the README", contract="repo-change.v1")
+        thread.propose(changes={"README.md": "# fixture\n\nedit\n"})
+        kit.close()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli(["--home", str(self.root / ".syberlabs"), "--repo", str(self.root), "--actor", "dev@example.test",
+                        "--thread", thread.id, "check", "c1", *extra])
+        return code, out.getvalue()
+
+    # node:test style: two failures early, then far more than 4,096 characters of passing lines and the summary.
+    LONG_FAILING = ("import sys; w = sys.stdout.write; w('not ok 1 - formats a leap day' + chr(10)); "
+                    "w('not ok 2 - ' + 'q' * 300 + chr(10)); "
+                    "w(''.join('ok %d - passes case %d' % (n, n) + chr(10) for n in range(3, 900))); "
+                    "w('# tests 900' + chr(10) + '# pass 898' + chr(10) + '# fail 2' + chr(10)); sys.exit(1)")
+
+    def test_the_failure_names_end_the_check_view_so_its_last_800_characters_name_them(self):
+        """A reader that keeps the end of the output (Syber keeps 800 characters) sees which tests failed."""
+        code, shown = self.run_check_command(self.LONG_FAILING)
+        self.assertEqual(code, 1)
+        tail_view = shown.split("--- tests output (tail) ---\n", 1)[1].split("--- tests failures ---", 1)[0]
+        self.assertNotIn("formats a leap day", tail_view, "the 1,500-character tail view alone does not show it")
+        block = shown.rsplit("--- tests failures ---\n", 1)[1]
+        self.assertEqual(block, "not ok 1 - formats a leap day\nnot ok 2 - " + "q" * (runner.MAX_FAILURE_CHARS - 14) + "...\n")
+        self.assertIn("not ok 1 - formats a leap day", shown[-800:])
+        self.assertLess(shown.index("--- tests output (tail) ---"), shown.index("--- tests failures ---"))
+
+    def test_the_json_view_is_unchanged_and_a_tail_without_failures_prints_no_block(self):
+        code, shown = self.run_check_command(self.LONG_FAILING, "--json")
+        verdict = json.loads(shown)
+        self.assertEqual(set(verdict), {"candidate", "acceptable", "status", "reason", "rule", "checks", "untested",
+                                        "base_current", "hint"})
+        self.assertNotIn("--- tests failures ---", shown)
+        self.assertTrue(verdict["checks"][0]["output_tail"].startswith("failures:\nnot ok 1 - formats a leap day\n"))
+
+    def test_a_failed_check_with_no_failure_line_prints_no_failures_block(self):
+        code, shown = self.run_check_command("import sys; print('npm ERR! missing script: test'); sys.exit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn("npm ERR! missing script: test", shown)
+        self.assertNotIn("failures ---", shown)
+
+
+class FailureNamesReader(unittest.TestCase):
+    def test_failure_names_reads_the_preface_and_is_bounded_whatever_the_tail_holds(self):
+        tail = runner._with_failures("x" * 5000, ["not ok 1 - a", "FAILED t.py::b"], 3)
+        self.assertEqual(runner.failure_names(tail), ["not ok 1 - a", "FAILED t.py::b", "... and 1 more"])
+        self.assertEqual(runner.failure_names("plain tail\nnot ok 1 - x\n"), [])
+        self.assertEqual(runner.failure_names("failures:\nno marker after it"), [])
+        forged = "failures:\n" + "\n".join("n" * 900 for _ in range(50)) + "\n--- output tail ---\n"
+        names = runner.failure_names(forged)
+        self.assertEqual(len(names), runner.MAX_FAILURES)
+        self.assertTrue(all(len(name) == runner.MAX_FAILURE_CHARS for name in names))
 
 
 if __name__ == "__main__":

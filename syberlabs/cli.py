@@ -39,6 +39,7 @@ from syberlabs import critic
 from syberlabs import githits
 from syberlabs import metrics
 from syberlabs.build import ACT_CLASSES, Kit, hint
+from syberlabs.checks import failure_names
 from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
@@ -689,6 +690,12 @@ def _run(kit: Kit, args) -> int:
                     # not be is still given text it can encode.
                     tail = tail.encode(encoding, errors="replace").decode(encoding, errors="replace")
                     print(f"--- {result.name} output (tail) ---\n{tail}")
+                    # The failure lines the host recorded at the head of the tail, repeated after it: a reader that
+                    # keeps only the end of this output still sees which tests failed. Bounded by failure_names.
+                    names = failure_names(result.output_tail)
+                    if names:
+                        listed = "\n".join(names).encode(encoding, errors="replace").decode(encoding, errors="replace")
+                        print(f"--- {result.name} failures ---\n{listed}")
         return 0 if verdict.acceptable else 1
     elif args.command == "findings":
         view = thread._view(args.candidate)
