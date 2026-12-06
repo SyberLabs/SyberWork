@@ -1,0 +1,144 @@
+name: gates
+
+# Factory CI gates for SyberWork (FACTORY red-team rubric §1 to §3): G2 bridge quota
+# floor, G3 bridge adversarial pass, G4 positive reconcile, G5 protected-text diff and
+# G6 bridge mapping lint. One workflow file, each gate still its own job with its
+# original job id and name, so every check name is unchanged and branch protection
+# still decides which gate is required. ci.yml (G8) is separate and unchanged.
+# Gate status lives in docs/G*_*.md; update it only from real run output.
+# Attest's gates are separate gates in the attest repo.
+#
+# push runs on main only: an unfiltered push trigger ran every gate twice for each
+# pull request commit (once for the push, once for the pull request).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  g2-bridge-quota-floor:
+    # Fails when SyberWork bridge red-team cases per category fall below
+    # PI 3, AB 3, DS 3, SIM 2, SCH 4, COST 1, REC 6. Counts active + xfail, never a stub.
+    name: G2 Bridge quota floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      # The counter's own rules first: stubs, crashes, xpasses, missing tests, an empty
+      # inventory and a lowered floor must all be refused.
+      - name: Gate controls
+        run: PYTHONPATH=. python -m unittest -v tests.test_g2_bridge_quota_floor
+      # Runs even if the controls failed, so one run reports the real counts.
+      - name: Quota floor
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python scripts/g2_bridge_quota_floor.py
+
+  g3-bridge-adversarial-pass:
+    # Fails when any active SyberWork bridge red-team case (tests/test_bridge_redteam*.py
+    # CASES) or positive control does not pass, when an xfail stops failing an assertion,
+    # or when a stub has no reason. xfail and stub cases are open gaps, never passes.
+    name: G3 Bridge adversarial pass
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      # The gate's own rules first, on synthetic inventories: a failing, skipped or
+      # missing active case, an xpass, a crashed xfail, a stub with no reason and a
+      # missing positive control must all fail, and a soft suite must not catch a twin.
+      - name: Gate controls
+        run: PYTHONPATH=. python -m unittest -v tests.test_g3_bridge_adversarial_pass
+      # Runs even if the controls failed, so one run reports the real result.
+      - name: Active bridge red-team cases (R1-R9)
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python scripts/g3_bridge_adversarial_pass.py --report "$RUNNER_TEMP/g3-report.json"
+      # The same suite against a refuse-everything and an accept-everything destination
+      # match, each in a throwaway copy of the tree. Both must turn the gate red.
+      - name: Refuse-everything and accept-everything twins
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python scripts/g3_bridge_adversarial_pass.py --twins "$RUNNER_TEMP/g3-report.json"
+
+  g4-positive-reconcile:
+    name: G4 Positive reconcile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Positive controls, twins, mutants and gate self-tests
+        # Runs every id in tests/g4_positive_reconcile.txt; any missing, skipped or
+        # non-passing id fails the job. Standard library only, no installs.
+        run: python scripts/g4_positive_reconcile.py
+
+  # G5 Protected-text diff: protected requirement text (docs/attest.policy.yaml
+  # match rules) must be byte-identical between base and head unless an approved
+  # change decision already on the base branch binds the exact before/after digests.
+  g5-protected-text:
+    name: G5 Protected-text diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      # Controls first, on frozen fixtures: the checker must refuse every weakening
+      # and pass a descriptive edit, or the diff check below proves nothing.
+      - name: Gate controls
+        run: PYTHONPATH=. python -m unittest -v tests.test_g5_protected_text
+      # On a PR, HEAD is the merge commit and HEAD^1 is the base branch tip it
+      # was merged onto. On push, compare with the previous main tip.
+      - name: Protected-text diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            base=$(git rev-parse HEAD^1)
+          else
+            base="$BEFORE"
+          fi
+          python scripts/g5_protected_text.py --base "$base" --head HEAD
+
+  g6-bridge-mapping:
+    # G6 fails when an Attest artifact type can map to a `reconciled` event, or when
+    # caller-supplied `success`/`evidence` is accepted as reconciliation proof.
+    name: G6 Bridge mapping lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Static bridge mapping lint
+        run: python scripts/g6_bridge_mapping_lint.py
+      - name: G6 behavior, lint self-test, and positive controls
+        # The same tests also run in ci.yml's full suite; here they gate G6 alone.
+        run: >-
+          PYTHONPATH=. python -m unittest -v
+          tests.test_g6_bridge_mapping
+          tests.test_attest_reconcile_map
+          tests.test_reconciliation

@@ -27,7 +27,7 @@ Not required on `main`. Not covered: see Scope.
 
 ## Job
 
-Workflow `.github/workflows/g4-positive-reconcile.yml`, job **`G4 Positive reconcile`**,
+Workflow `.github/workflows/gates.yml`, job **`G4 Positive reconcile`**,
 on push and pull request. It runs on ubuntu-latest with Python 3.12, using the standard
 library only. Run it locally with:
 
