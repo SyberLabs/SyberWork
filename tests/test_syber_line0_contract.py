@@ -192,6 +192,24 @@ class SyberLine0Contract(cc.ClaudeCodeCase):
         self.assertIsInstance(verdict["reason"], str)  # quoted as the refusal (:437)
         self.assertNotEqual(code, 0)
 
+    def test_three_failed_candidates_name_their_failures_in_syber_last_800_characters(self):
+        """Syber's no_passing_candidate summary quotes ``(propose.err || propose.out).trim().slice(-800)`` (:463).
+        Syber fans out K searches in one thread, each ``propose`` named ``syber-line0-<k>`` (:405-409), and quotes
+        the last one's output. With three searches whose candidates all fail, those 800 characters name the last
+        failed candidate and a failing test of it, read from the evaluations the host recorded."""
+        self.assertEqual(self.syber(SYBER_ARGV["init"])[0], 0)
+        self.assertEqual(self.syber(SYBER_ARGV["start"])[0], 0)
+        for k in (1, 2, 3):
+            broken = {"src/export.py": f"def to_csv(:  # attempt {k}\n", "tests/test_export.py": GOOD["tests/test_export.py"]}
+            argv = [*SYBER_ARGV["propose"][:-4], "--name", f"syber-line0-{k}", "--revision", "1"]
+            code, out, err = self.syber(argv, self.claude(f"broken{k}", first=broken, repair=broken))
+            self.assertEqual(code, 0, out + err)
+        failed = [c["id"] for c in self.status()["candidates"] if c["evaluation"] == "failed"]
+        self.assertEqual(len(failed), 3, out + err)
+        summary = (err or out).strip()[-800:]  # JavaScript's `||` takes stdout when stderr is empty
+        self.assertIn(f"\n{failed[-1]}: ", summary, summary)
+        self.assertRegex(summary, r"\n  [a-z][a-z0-9_.-]*: (not ok |FAILED |ERROR |FAIL: |ERROR: )\S", summary)
+
     def test_a_stand_in_under_a_path_with_spaces_still_launches(self):
         """Syber's builder names its Claude Code by path (SYBER_CLAUDE_BIN, :363); a path with spaces must reach the
         provider as one executable and run."""

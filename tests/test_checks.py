@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from syberlabs import checks as runner
 from syberlabs.build import Kit, default_contract, detect_checks
+from syberlabs import cli as cli_module
 from syberlabs.cli import main as cli
 from syberlabs.evolution import DEFAULTS, MAX_TAIL_CHARS
 
@@ -466,9 +467,9 @@ class Console(Fixture):
         self.assertIn("tests output (tail)", shown)
         self.assertIn("? 2 passed, 1 failed", shown)
 
-    def run_check_command(self, script, *extra):
+    def run_check_command(self, script, *extra, checks=None):
         self.commit()
-        contract = self.contract({"tests": {"argv": [PY, "-c", script]}})
+        contract = self.contract(checks or {"tests": {"argv": [PY, "-c", script]}})
         kit = self.kit(contract)
         thread = kit.start("Touch the README", contract="repo-change.v1")
         thread.propose(changes={"README.md": "# fixture\n\nedit\n"})
@@ -489,19 +490,33 @@ class Console(Fixture):
         """A reader that keeps the end of the output (Syber keeps 800 characters) sees which tests failed."""
         code, shown = self.run_check_command(self.LONG_FAILING)
         self.assertEqual(code, 1)
-        tail_view = shown.split("--- tests output (tail) ---\n", 1)[1].split("--- tests failures ---", 1)[0]
+        tail_view = shown.split("--- tests output (tail) ---\n", 1)[1].split("--- failures ---", 1)[0]
         self.assertNotIn("formats a leap day", tail_view, "the 1,500-character tail view alone does not show it")
-        block = shown.rsplit("--- tests failures ---\n", 1)[1]
-        self.assertEqual(block, "not ok 1 - formats a leap day\nnot ok 2 - " + "q" * (runner.MAX_FAILURE_CHARS - 14) + "...\n")
-        self.assertIn("not ok 1 - formats a leap day", shown[-800:])
-        self.assertLess(shown.index("--- tests output (tail) ---"), shown.index("--- tests failures ---"))
+        block = shown.rsplit("--- failures ---\n", 1)[1]
+        self.assertEqual(block, "tests: not ok 1 - formats a leap day\n"
+                                "tests: not ok 2 - " + "q" * (runner.MAX_FAILURE_CHARS - 21) + "...\n")
+        self.assertIn("tests: not ok 1 - formats a leap day", shown[-800:])
+        self.assertLess(shown.index("--- tests output (tail) ---"), shown.index("--- failures ---"))
+
+    def test_one_summary_after_every_tail_block_survives_a_later_noisy_check(self):
+        """Two failing checks: ``a_tests`` names its failures, ``b_lint`` (sorted after it) prints a long tail and no
+        failure line. The summary comes after both tail blocks, so the end of the output still names the tests."""
+        noisy = "import sys; sys.stdout.write(('lint: style problem in line' + chr(10)) * 400); sys.exit(1)"
+        code, shown = self.run_check_command(None, checks={"a_tests": {"argv": [PY, "-c", self.LONG_FAILING]},
+                                                           "b_lint": {"argv": [PY, "-c", noisy]}})
+        self.assertEqual(code, 1)
+        self.assertEqual(shown.count("--- failures ---"), 1)
+        self.assertLess(shown.index("--- b_lint output (tail) ---"), shown.index("--- failures ---"))
+        self.assertEqual(shown.rsplit("--- failures ---\n", 1)[1].splitlines()[0], "a_tests: not ok 1 - formats a leap day")
+        self.assertIn("a_tests: not ok 1 - formats a leap day", shown[-800:])
+        self.assertNotIn("b_lint:", shown.rsplit("--- failures ---\n", 1)[1], "a check with no failure line lists none")
 
     def test_the_json_view_is_unchanged_and_a_tail_without_failures_prints_no_block(self):
         code, shown = self.run_check_command(self.LONG_FAILING, "--json")
         verdict = json.loads(shown)
         self.assertEqual(set(verdict), {"candidate", "acceptable", "status", "reason", "rule", "checks", "untested",
                                         "base_current", "hint"})
-        self.assertNotIn("--- tests failures ---", shown)
+        self.assertNotIn("--- failures ---", shown)
         self.assertTrue(verdict["checks"][0]["output_tail"].startswith("failures:\nnot ok 1 - formats a leap day\n"))
 
     def test_a_failed_check_with_no_failure_line_prints_no_failures_block(self):
@@ -521,6 +536,49 @@ class FailureNamesReader(unittest.TestCase):
         names = runner.failure_names(forged)
         self.assertEqual(len(names), runner.MAX_FAILURES)
         self.assertTrue(all(len(name) == runner.MAX_FAILURE_CHARS for name in names))
+
+    @staticmethod
+    def tail_naming(prefix, n, count=None, width=40):
+        names = [f"not ok {i} - {prefix} " + "w" * width for i in range(n)]
+        return runner._with_failures("x" * 5000, names[:runner.MAX_FAILURES], count or n)
+
+    def test_the_check_summary_holds_twenty_lines_across_checks(self):
+        checks = [{"name": "a_tests", "state": "failed", "output_tail": self.tail_naming("alpha", 15)},
+                  {"name": "b_more", "state": "timed_out", "output_tail": self.tail_naming("beta", 20, count=30, width=150)},
+                  {"name": "c_fine", "state": "passed", "output_tail": self.tail_naming("gamma", 3)}]
+        block = cli_module.check_failures_block(checks)
+        self.assertEqual(block[0], "--- failures ---")
+        listed = block[1:-1]
+        self.assertEqual(len(listed), cli_module.CHECK_FAILURES)
+        self.assertTrue(all(len(line) <= runner.MAX_FAILURE_CHARS for line in listed))
+        self.assertEqual([line.split(":")[0] for line in listed], ["a_tests"] * 15 + ["b_more"] * 5)
+        self.assertEqual(block[-1], "... and 25 more", "15 of b_more's 20 kept lines and the 10 its record counted")
+        self.assertFalse([line for line in block if "gamma" in line], "a passing check lists nothing")
+        self.assertEqual(cli_module.check_failures_block([{"name": "t", "state": "failed", "output_tail": "plain"}]), [])
+
+    @staticmethod
+    def view(cid, state, checks):
+        return {"id": cid, "evaluation": {"state": state, "checks": checks}}
+
+    def test_the_propose_block_is_bounded_and_ends_with_the_last_candidates_names(self):
+        views = [self.view(f"c{n}", "failed",
+                           [{"name": f"tests_{k}_" + "n" * 50, "state": "failed",
+                             "output_tail": self.tail_naming(f"cand{n}", 20, count=99, width=150)} for k in range(6)]
+                           + [{"name": "lint", "state": "timed_out", "output_tail": ""}])
+                 for n in range(1, 13)]
+        block = cli_module.failed_candidates_block(views)
+        self.assertEqual(block[0], "no candidate passed; failing checks and failure names, as recorded:")
+        self.assertEqual(block[1], "... 4 earlier failed candidates not listed")
+        self.assertEqual(sum(1 for line in block if not line.startswith(" ") and line.startswith("c")),
+                         cli_module.PROPOSE_CANDIDATES)
+        last = block[block.index(next(line for line in block if line.startswith("c12: "))):]
+        self.assertEqual(len([line for line in last if line.startswith("  tests_")]), cli_module.PROPOSE_FAILURES)
+        self.assertTrue(last[-1].startswith("  ... and "))
+        self.assertLessEqual(len("\n".join(last)), 800, "one candidate's lines fit in Syber's 800 characters")
+        self.assertLessEqual(len(last[0]), cli_module.PROPOSE_HEAD_CHARS)
+        self.assertIn("not ok 0 - cand12", "\n".join(block)[-800:])
+        self.assertEqual(cli_module.failed_candidates_block(views + [self.view("c13", "passed", [])]), [])
+        self.assertEqual(cli_module.failed_candidates_block([self.view("c1", "none", [])]), [])
 
 
 if __name__ == "__main__":
