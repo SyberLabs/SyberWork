@@ -102,6 +102,7 @@ from typing import NamedTuple
 
 from syberlabs.canonical import canonical
 from syberlabs.query_guard import fold, sign, utf8, verify
+from syberlabs.targets import NoRedirect
 
 DEFAULT_BASE_URL = "https://api.githits.dev/v1"
 API_PREFIX = "/v1"  # the OpenAPI paths start with it; the base URL ends with it
@@ -845,11 +846,6 @@ def query_digest(request: Request) -> str:
 
 # ------------------------------------------------------------------------------------------------------------- client
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None  # urllib then raises HTTPError with the 3xx status, which the client refuses
-
-
 def _loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -897,7 +893,7 @@ class Client:
             raise GitHitsError("bad_agent", f"{AGENT_ENV} must be printable ASCII of at most {MAX_AGENT_BYTES} bytes")
         self.session_id, self.agent = session_id, agent
         self.timeout, self.max_bytes = timeout, max_bytes
-        handlers = [_NoRedirect()] + ([urllib.request.ProxyHandler({})] if self._loopback else [])
+        handlers = [NoRedirect()] + ([urllib.request.ProxyHandler({})] if self._loopback else [])
         self._opener = urllib.request.build_opener(*handlers)
 
     @classmethod

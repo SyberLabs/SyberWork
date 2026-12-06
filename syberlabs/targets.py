@@ -201,6 +201,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise last if last is not None else OSError("no address to connect to")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: urllib raises ``HTTPError`` with the 3xx status, so a credential never follows a
+    ``Location`` to another origin."""
+
+    def redirect_request(self, *_request: object) -> None:  # urllib passes (req, fp, code, msg, headers, newurl)
+        return None
+
+
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
         return self.do_open(_PinnedHTTPSConnection, req, context=self._context)

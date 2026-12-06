@@ -33,7 +33,7 @@ from syberlabs.evolution import (AUTOMATION_ROLES, candidate_record, candidate_v
 from syberlabs.jcs import envelope_jcs
 from syberlabs import metrics as work_metrics
 from syberlabs.planner import HttpPlanner, planning_context
-from syberlabs.targets import credentialed_opener, guard_request, header_value_ok, trusted_origin
+from syberlabs.targets import NoRedirect, credentialed_opener, guard_request, header_value_ok, trusted_origin
 from syberlabs.values import at_path
 from syberwork.storage import (
     ActionRegistry,
@@ -54,13 +54,6 @@ METRIC_KEYS = ("cases_open", "cases_total", "proposals_admitted_total", "proposa
                "effects_settled_applied_total", "effects_settled_not_applied_total", "queue_depth")
 # Witness verdicts that mean the log holds a head this history does not have (``Work.witness_status``).
 WITNESS_CONFLICTS = ("head_differs", "beyond_history", "chain_broken")
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Do not forward action credentials or source tokens to another origin."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 HTTP = credentialed_opener(NoRedirect)

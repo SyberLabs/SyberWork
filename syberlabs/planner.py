@@ -10,7 +10,7 @@ from typing import Any, Mapping, Protocol
 
 from syberlabs.canonical import canonical
 from syberlabs.errors import Rejected
-from syberlabs.targets import credentialed_opener, guard_request, trusted_origin
+from syberlabs.targets import NoRedirect, credentialed_opener, guard_request, trusted_origin
 
 
 class PlannerRefusal(Rejected):
@@ -45,12 +45,7 @@ def planning_context(contract: Mapping[str, Any], acceptance: list) -> dict[str,
     }
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_HTTP = credentialed_opener(_NoRedirect)
+_HTTP = credentialed_opener(NoRedirect)
 
 
 class HttpPlanner:
