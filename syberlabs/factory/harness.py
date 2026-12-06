@@ -865,9 +865,3 @@ def chrome_trace(records: list[dict]) -> dict:
     header = records[0] if records and records[0].get("t") == "run" else {}
     return {"traceEvents": events, "displayTimeUnit": "ms",
             "metadata": {"run_id": header.get("run_id"), "revision": header.get("revision")}}
-
-
-def journal_digest(path: str | Path) -> str:
-    """SHA-256 of the journal file's bytes."""
-    import hashlib
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
