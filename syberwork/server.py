@@ -5,9 +5,12 @@ import hmac
 import json
 import os
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from syberlabs.evolution import AUTOMATION_ROLES
@@ -118,6 +121,131 @@ def _preview(work: Work, case_id: str, data: dict, name: str, roles: list) -> di
     found = previewed.get("provenance") or {}
     return {**previewed, "provenance": {"module": _module(found.get("module")), "symbol": found.get("symbol"), "line": found.get("line")},
             "written": False, "note": "Admission now for a proposal not yet made; nothing was recorded and nothing is reserved"}
+
+
+NOT_FOUND = object()   # a read route that does not exist: answered 404 {"error": "not_found"}
+INSTALLED = {"installed": True}
+
+
+def _profile(user: dict[str, Any]) -> dict[str, Any]:
+    profile = {"name": user["name"], "roles": user.get("roles", []), "sources": user.get("sources", [])}
+    for key in ("principal_id", "kind", "organization", "delegation"):
+        if key in user:
+            profile[key] = user[key]
+    return profile
+
+
+def _guards_case_read(parts: list[str]) -> bool:
+    return any(tuple(parts[:len(prefix)]) == prefix for prefix in CASE_READS)
+
+
+def _case_read(work: Work, parts: list[str], witness_log: Any) -> Any:
+    """GET /api/cases/{id}[/...]: one case and the views beside it."""
+    match parts:
+        case ["api", "cases", case_id]:
+            return work.inspect(case_id)
+        case ["api", "cases", case_id, "candidates"]:
+            return work.candidates(case_id)
+        case ["api", "cases", case_id, "verify"]:
+            # The chain, and the witness's signed heads when serve reads its log (Work.verify_history).
+            return work.verify_history(case_id, witness_log)
+        case ["api", "cases", case_id, "side"]:
+            # Work.side_channel: the JCS digest and deciding rule id stored beside each event. Neither is
+            # in the event hash; events written before that table existed have no row.
+            return work.side_channel(unquote(case_id))
+        case ["api", "cases", case_id, "witness"]:
+            # Work.witness_status: each signed chain head the witness's log holds for this case, judged against
+            # the events now. Without a configured log the answer says so; nothing is drawn as witnessed.
+            return work.witness_status(unquote(case_id), witness_log)
+    return NOT_FOUND
+
+
+def _registry_read(work: Work, parts: list[str], roles: list[str]) -> Any:
+    """GET /api/contracts[/...], /api/policies, /api/actions, /api/sources."""
+    match parts:
+        case ["api", "contracts"]:
+            return work.list_contracts()
+        case ["api", "contracts", contract_id, version]:
+            return work.contract(unquote(contract_id), _version(version))
+        case ["api", "contracts", contract_id, version, "artifacts"]:
+            return work.artifacts(unquote(contract_id), _version(version))
+        case ["api", "policies"]:
+            if not _policy_reader(roles):
+                raise Rejected("forbidden", "admin or manager role required, without an automation role")
+            return work.list_policies()
+        case ["api", "sources"] if "admin" not in roles:
+            # Anyone else sees only the read roles, so a refusal can name the role it needs.
+            return _source_roles(work)
+        case ["api", "actions" | "sources"]:
+            if "admin" not in roles:
+                raise Rejected("forbidden", "admin role required")
+            return work.registry(parts[1])
+    return NOT_FOUND
+
+
+@dataclass(frozen=True)
+class CaseCall:
+    """POST /api/cases/{case_id}/{operation}: who asks, with what body."""
+
+    work: Work
+    case_id: str
+    data: dict[str, Any]
+    actor: str
+    roles: list[str]
+    user: dict[str, Any]
+
+
+def _attest(call: CaseCall) -> Any:
+    data = call.data
+    if data["source"] not in call.user.get("sources", []):
+        raise Rejected("source_denied", "actor cannot attest this source")
+    return call.work.attest(call.case_id, data["key"], data["value"], data["source"], data["version"], call.actor)
+
+
+CASE_OPERATIONS: dict[str, Callable[[CaseCall], Any]] = {
+    "facts": _attest,
+    "refresh": lambda c: c.work.refresh_fact(c.case_id, c.data["source"], c.data["key"], c.data["record_key"],
+                                             c.actor, c.roles),
+    "resolution-request": lambda c: c.work.request_resolution(c.case_id, c.data["key"], c.actor, c.roles),
+    "resolution-resolve": lambda c: c.work.resolve_resolution(c.case_id, c.data["task_id"], c.actor, c.roles),
+    "resolution-escalate": lambda c: c.work.escalate_resolution(c.case_id, c.data["task_id"], c.actor, c.roles),
+    "cancel": lambda c: c.work.cancel_case(c.case_id, c.data["reason"], c.actor, c.roles),
+    "proposals": lambda c: c.work.propose(c.case_id, c.data["action"], c.data["args"], c.actor, c.roles,
+                                          c.data.get("origin", "human")),
+    "compiled": lambda c: c.work.compiled_propose(c.case_id, c.actor, c.roles),
+    "suggest": lambda c: c.work.model_propose(c.case_id, c.actor, c.roles),
+    "approve": lambda c: c.work.approve(c.case_id, c.data["proposal_id"], c.actor, c.roles),
+    "commit": lambda c: c.work.commit(c.case_id, c.data["proposal_id"], c.actor),
+    "signoff": lambda c: c.work.signoff(c.case_id, c.actor, c.roles, c.data["role"]),
+    "candidates": lambda c: c.work.record_candidate(c.case_id, c.data, c.actor, c.roles),
+    "evaluations": lambda c: c.work.record_evaluation(c.case_id, c.data, c.actor, c.roles),
+    "searches": lambda c: c.work.record_search(c.case_id, c.data["phase"], c.data["search"], c.actor, c.roles),
+    "preview": lambda c: _preview(c.work, c.case_id, c.data, c.actor, c.roles),
+    "replay": lambda c: c.work.replay(c.case_id, c.data["contract_version"], c.data["policy_version"]),
+}
+
+
+def _case_operation(call: CaseCall, operation: str) -> Any:
+    """A case operation from the table (``witness`` and ``reconcile`` are routed in ``make_server``)."""
+    if operation not in CASE_OPERATIONS:
+        raise Rejected("unknown_route", operation)
+    return CASE_OPERATIONS[operation](call)
+
+
+def _install(work: Work, parts: list[str], data: dict[str, Any]) -> bool:
+    """An administrator's install route; False when ``parts`` names none."""
+    match parts:
+        case ["api", "contracts"]:
+            work.install_contract(data)
+        case ["api", "policies"]:
+            work.install_policy(data)
+        case ["api", "actions", name]:
+            work.install_action(name, data)
+        case ["api", "sources", name]:
+            work.install_source(name, data)
+        case _:
+            return False
+    return True
 
 
 class UserFile:
@@ -271,89 +399,68 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
         def _parts(self):
             return [p for p in urlsplit(self.path).path.split("/") if p]
 
+        def _api_read(self, parts, user):
+            """A JSON read under /api other than the builder's, or NOT_FOUND."""
+            match parts:
+                case ["api", "me"]:
+                    return _profile(user)
+                case ["api", "console"]:
+                    # What the console needs to render honest states; no secret or URL is disclosed.
+                    # witness: whether serve reads the witness's log, and the role that may ask it to sign (None: no one).
+                    # certificates: whether serve reads a Build Thread home's certificates; the path is not disclosed.
+                    return {"planner_configured": _planner_configured(), "effects": work.effects,
+                            "witness": {"log": witness_log is not None, "request_role": witness_role},
+                            "certificates": {"configured": certificates is not None}}
+                case ["api", "certificates"]:
+                    # Admission certificates of Build Threads, each verified by serve under a configured key. A case
+                    # has none, so there is no per-case route. Without a configured home the answer says so.
+                    return certificates.listing() if certificates is not None else certificates_not_configured()
+                case ["api", "cases"]:
+                    return work.list_cases()
+                case ["api", "cases", case_id, "proposals", proposal_id, "explain"]:
+                    # The deciding rule for a stored proposal: ?when=recorded (the original decision) or now (the default).
+                    when = parse_qs(urlsplit(self.path).query).get("when", ["now"])[-1]
+                    return _explanation(work, unquote(case_id), unquote(proposal_id), when)
+                case ["api", "cases", *_]:
+                    return _case_read(work, parts, witness_log)
+            return _registry_read(work, parts, user.get("roles", []))
+
+        def _work_items(self, parts):
+            """Per-work-item metrics (docs/METRICS.md): every item, or one thread's, with each number's basis."""
+            try:
+                self._json(work.work_items(unquote(parts[2]) if len(parts) == 3 else None))
+            except Rejected as e:
+                self._json({"error": e.code, "detail": e.detail}, 404 if e.code == "unknown_case" else 409)
+
+        def _builder_read(self, user, parts):
+            outcome = dispatch_get(work, user, parts, urlsplit(self.path).query, self.headers.get("Last-Event-ID"))
+            if isinstance(outcome, dict):
+                self._json(outcome)
+            else:
+                self._sse(outcome)
+
+        def _read(self, parts):
+            user = self._user()
+            if _guards_case_read(parts) and not _case_reader(user.get("roles", [])):
+                raise Rejected("forbidden", "a role beyond observer is required to read cases, contracts, certificates, metrics and builder views")
+            if parts[:2] == ["metrics", "work_items"] and len(parts) in (2, 3):
+                return self._work_items(parts)
+            if len(parts) == 2 and parts[0] == "metrics":
+                return self._metric(unquote(parts[1]))
+            if parts[:2] == ["api", "builder"]:
+                return self._builder_read(user, parts)
+            found = self._api_read(parts, user)
+            return self._json({"error": "not_found"}, 404) if found is NOT_FOUND else self._json(found)
+
         def do_GET(self):
             try:
                 parts = self._parts()
                 if not parts or parts == ["index.html"]:
                     self._static("index.html", "text/html")
-                    return
-                if len(parts) == 1 and parts[0] in ASSETS:
+                elif len(parts) == 1 and parts[0] in ASSETS:
                     self._static(parts[0], ASSETS[parts[0]])
-                    return
-                user = self._user()
-                if any(tuple(parts[:len(prefix)]) == prefix for prefix in CASE_READS) and not _case_reader(user.get("roles", [])):
-                    raise Rejected("forbidden", "a role beyond observer is required to read cases, contracts, certificates, metrics and builder views")
-                if len(parts) in (2, 3) and parts[:2] == ["metrics", "work_items"]:
-                    # Per-work-item metrics (docs/METRICS.md): every item, or one thread's, with each number's basis.
-                    try:
-                        self._json(work.work_items(unquote(parts[2]) if len(parts) == 3 else None))
-                    except Rejected as e:
-                        self._json({"error": e.code, "detail": e.detail}, 404 if e.code == "unknown_case" else 409)
-                elif len(parts) == 2 and parts[0] == "metrics":
-                    self._metric(unquote(parts[1]))
-                elif parts == ["api", "me"]:
-                    profile = {"name": user["name"], "roles": user.get("roles", []), "sources": user.get("sources", [])}
-                    for key in ("principal_id", "kind", "organization", "delegation"):
-                        if key in user:
-                            profile[key] = user[key]
-                    self._json(profile)
-                elif parts == ["api", "console"]:
-                    # What the console needs to render honest states; no secret or URL is disclosed.
-                    # witness: whether serve reads the witness's log, and the role that may ask it to sign (None: no one).
-                    # certificates: whether serve reads a Build Thread home's certificates; the path is not disclosed.
-                    self._json({"planner_configured": _planner_configured(), "effects": work.effects,
-                                "witness": {"log": witness_log is not None, "request_role": witness_role},
-                                "certificates": {"configured": certificates is not None}})
-                elif parts == ["api", "certificates"]:
-                    # Admission certificates of Build Threads, each verified by serve under a configured key. A case
-                    # has none, so there is no per-case route. Without a configured home the answer says so.
-                    self._json(certificates.listing() if certificates is not None else certificates_not_configured())
-                elif parts == ["api", "cases"]:
-                    self._json(work.list_cases())
-                elif parts == ["api", "contracts"]:
-                    self._json(work.list_contracts())
-                elif len(parts) == 4 and parts[:2] == ["api", "contracts"]:
-                    self._json(work.contract(unquote(parts[2]), _version(parts[3])))
-                elif len(parts) == 5 and parts[:2] == ["api", "contracts"] and parts[4] == "artifacts":
-                    self._json(work.artifacts(unquote(parts[2]), _version(parts[3])))
-                elif parts == ["api", "policies"]:
-                    if not _policy_reader(user.get("roles", [])):
-                        raise Rejected("forbidden", "admin or manager role required, without an automation role")
-                    self._json(work.list_policies())
-                elif parts == ["api", "sources"] and "admin" not in user.get("roles", []):
-                    # Anyone else sees only the read roles, so a refusal can name the role it needs.
-                    self._json(_source_roles(work))
-                elif parts in (["api", "actions"], ["api", "sources"]):
-                    if "admin" not in user.get("roles", []):
-                        raise Rejected("forbidden", "admin role required")
-                    self._json(work.registry(parts[1]))
-                elif len(parts) == 3 and parts[:2] == ["api", "cases"]:
-                    self._json(work.inspect(parts[2]))
-                elif len(parts) == 4 and parts[:2] == ["api", "cases"] and parts[3] == "candidates":
-                    self._json(work.candidates(parts[2]))
-                elif len(parts) == 4 and parts[:2] == ["api", "cases"] and parts[3] == "verify":
-                    # The chain, and the witness's signed heads when serve reads its log (Work.verify_history).
-                    self._json(work.verify_history(parts[2], witness_log))
-                elif len(parts) == 4 and parts[:2] == ["api", "cases"] and parts[3] == "side":
-                    # Work.side_channel: the JCS digest and deciding rule id stored beside each event. Neither is
-                    # in the event hash; events written before that table existed have no row.
-                    self._json(work.side_channel(unquote(parts[2])))
-                elif len(parts) == 4 and parts[:2] == ["api", "cases"] and parts[3] == "witness":
-                    # Work.witness_status: each signed chain head the witness's log holds for this case, judged against
-                    # the events now. Without a configured log the answer says so; nothing is drawn as witnessed.
-                    self._json(work.witness_status(unquote(parts[2]), witness_log))
-                elif len(parts) == 6 and parts[:2] == ["api", "cases"] and parts[3] == "proposals" and parts[5] == "explain":
-                    # The deciding rule for a stored proposal: ?when=recorded (the original decision) or now (the default).
-                    when = parse_qs(urlsplit(self.path).query).get("when", ["now"])[-1]
-                    self._json(_explanation(work, unquote(parts[2]), unquote(parts[4]), when))
-                elif parts[:2] == ["api", "builder"]:
-                    outcome = dispatch_get(work, user, parts, urlsplit(self.path).query, self.headers.get("Last-Event-ID"))
-                    if isinstance(outcome, dict):
-                        self._json(outcome)
-                    else:
-                        self._sse(outcome)
                 else:
-                    self._json({"error": "not_found"}, 404)
+                    self._read(parts)
             except Rejected as e:
                 status = {"unauthorized": 401, "not_found": 404, "unknown_metric": 404}.get(e.code, 409)
                 if e.code == "forbidden" and self._parts()[:2] != ["api", "builder"]:
@@ -404,6 +511,44 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
 
+        def _ask_witness(self, call):
+            """Ask the witness to sign this head. It appends to its own log; the case gets nothing."""
+            if witness_client is None:
+                raise Rejected("witness_not_configured", "serve has no witness to ask; set SYBERWORK_WITNESS_PORT and SYBERWORK_WITNESS_ROLE")
+            # An automation credential never asks, as it never reads policies: a leaf cannot be removed.
+            if witness_role not in call.roles or AUTOMATION_ROLES.intersection(call.roles):
+                raise Rejected("forbidden", f"{witness_role} role required to ask the witness, without an automation role")
+            # The display name is a trace label beside the principal id, not a compared identity.
+            return work.request_witness(unquote(call.case_id), witness_client, witness_log, call.user["name"],
+                                        call.user.get("principal_id"))
+
+        def _write(self, user, parts, data):
+            actor, roles = actor_of(user), user.get("roles", [])  # the principal id, never the display name
+            if "admin" in roles and _install(work, parts, data):
+                return INSTALLED
+            match parts:
+                case ["api", "cases"]:
+                    if "operator" not in roles:
+                        raise Rejected("forbidden", "operator role required")
+                    return {"id": work.create_case(data["contract_id"], data["version"], data["inputs"], actor)}
+                case ["api", "cases", case_id, operation]:
+                    call = CaseCall(work, case_id, data, actor, roles, user)
+                    if operation == "witness":
+                        result = self._ask_witness(call)
+                    elif operation == "reconcile":
+                        # Spelled out, not in CASE_OPERATIONS: factory gate G6 (scripts/g6_bridge_mapping_lint.py)
+                        # reads this route. Only the proposal is named. Any outcome-shaped field (success, evidence,
+                        # proof, an Attest receipt, ...) is refused rather than ignored.
+                        if set(data) != {"proposal_id"}:
+                            raise Rejected("manual_reconciliation_disabled", "the destination must report the outcome")
+                        result = work.reconcile(case_id, data["proposal_id"], actor, roles)
+                    else:
+                        result = _case_operation(call, operation)
+                    return result
+                case ["api", "builder", *_]:
+                    return dispatch_post(work, user, parts, data)
+            raise Rejected("forbidden", "route unavailable or admin role required")
+
         def do_POST(self):
             try:
                 try:
@@ -412,80 +557,11 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
                     self._discard_body()   # refused before the body is read (FM-49)
                     raise
                 parts, data = self._parts(), self._body()
-                actor, roles = actor_of(user), user.get("roles", [])  # the principal id, never the display name
-                if parts == ["api", "contracts"] and "admin" in roles:
-                    work.install_contract(data); result = {"installed": True}
-                elif parts == ["api", "policies"] and "admin" in roles:
-                    work.install_policy(data); result = {"installed": True}
-                elif len(parts) == 3 and parts[:2] == ["api", "actions"] and "admin" in roles:
-                    work.install_action(parts[2], data); result = {"installed": True}
-                elif len(parts) == 3 and parts[:2] == ["api", "sources"] and "admin" in roles:
-                    work.install_source(parts[2], data); result = {"installed": True}
-                elif parts == ["api", "cases"]:
-                    if "operator" not in roles:
-                        raise Rejected("forbidden", "operator role required")
-                    result = {"id": work.create_case(data["contract_id"], data["version"], data["inputs"], actor)}
-                elif len(parts) == 4 and parts[:2] == ["api", "cases"]:
-                    case_id, operation = parts[2:]
-                    if operation == "facts":
-                        if data["source"] not in user.get("sources", []):
-                            raise Rejected("source_denied", "actor cannot attest this source")
-                        result = work.attest(case_id, data["key"], data["value"], data["source"], data["version"], actor)
-                    elif operation == "refresh":
-                        result = work.refresh_fact(case_id, data["source"], data["key"], data["record_key"], actor, roles)
-                    elif operation == "resolution-request":
-                        result = work.request_resolution(case_id, data["key"], actor, roles)
-                    elif operation == "resolution-resolve":
-                        result = work.resolve_resolution(case_id, data["task_id"], actor, roles)
-                    elif operation == "resolution-escalate":
-                        result = work.escalate_resolution(case_id, data["task_id"], actor, roles)
-                    elif operation == "cancel":
-                        result = work.cancel_case(case_id, data["reason"], actor, roles)
-                    elif operation == "proposals":
-                        result = work.propose(case_id, data["action"], data["args"], actor, roles, data.get("origin", "human"))
-                    elif operation == "compiled":
-                        result = work.compiled_propose(case_id, actor, roles)
-                    elif operation == "suggest":
-                        result = work.model_propose(case_id, actor, roles)
-                    elif operation == "approve":
-                        result = work.approve(case_id, data["proposal_id"], actor, roles)
-                    elif operation == "commit":
-                        result = work.commit(case_id, data["proposal_id"], actor)
-                    elif operation == "signoff":
-                        result = work.signoff(case_id, actor, roles, data["role"])
-                    elif operation == "reconcile":
-                        # Only the proposal is named. Any outcome-shaped field (success, evidence,
-                        # proof, an Attest receipt, ...) is refused rather than ignored.
-                        if set(data) != {"proposal_id"}:
-                            raise Rejected("manual_reconciliation_disabled", "the destination must report the outcome")
-                        result = work.reconcile(case_id, data["proposal_id"], actor, roles)
-                    elif operation == "candidates":
-                        result = work.record_candidate(case_id, data, actor, roles)
-                    elif operation == "evaluations":
-                        result = work.record_evaluation(case_id, data, actor, roles)
-                    elif operation == "searches":
-                        result = work.record_search(case_id, data["phase"], data["search"], actor, roles)
-                    elif operation == "preview":
-                        result = _preview(work, case_id, data, actor, roles)
-                    elif operation == "witness":
-                        # Ask the witness to sign this head. It appends to its own log; the case gets nothing.
-                        if witness_client is None:
-                            raise Rejected("witness_not_configured", "serve has no witness to ask; set SYBERWORK_WITNESS_PORT and SYBERWORK_WITNESS_ROLE")
-                        # An automation credential never asks, as it never reads policies: a leaf cannot be removed.
-                        if witness_role not in roles or AUTOMATION_ROLES.intersection(roles):
-                            raise Rejected("forbidden", f"{witness_role} role required to ask the witness, without an automation role")
-                        result = work.request_witness(unquote(case_id), witness_client, witness_log, user["name"], user.get("principal_id"))  # a trace label beside the principal id, not a compared identity
-                    elif operation == "replay":
-                        result = work.replay(case_id, data["contract_version"], data["policy_version"])
-                    else:
-                        raise Rejected("unknown_route", operation)
-                elif parts[:2] == ["api", "builder"]:
-                    result = dispatch_post(work, user, parts, data)
-                else:
-                    raise Rejected("forbidden", "route unavailable or admin role required")
-                self._json(result)
-            except (Rejected, KeyError, TypeError, ValueError, json.JSONDecodeError) as e:
-                self._json({"error": e.code if isinstance(e, Rejected) else "invalid_request", "detail": e.detail if isinstance(e, Rejected) else str(e)[:200]}, 409)
+                self._json(self._write(user, parts, data))
+            except Rejected as e:
+                self._json({"error": e.code, "detail": e.detail}, 409)
+            except (KeyError, TypeError, ValueError) as e:   # json.JSONDecodeError is a ValueError
+                self._json({"error": "invalid_request", "detail": str(e)[:200]}, 409)
             except Exception:
                 self._json({"error": "internal_error"}, 500)
 
