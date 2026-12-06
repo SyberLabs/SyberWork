@@ -7,6 +7,7 @@ recorded, and a timeout leaves npm's children alive. ``docs/CONSUMERS.md`` is th
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,7 @@ from unittest.mock import patch
 from syberlabs import checks as runner
 from syberlabs.build import Kit, default_contract, detect_checks
 from syberlabs.cli import main as cli
-from syberlabs.evolution import DEFAULTS
+from syberlabs.evolution import DEFAULTS, MAX_TAIL_CHARS
 
 PY = sys.executable
 GIT_ENV = {"GIT_AUTHOR_NAME": "dev", "GIT_AUTHOR_EMAIL": "dev@example.test",
@@ -241,6 +242,168 @@ class CredentialPassthrough(Fixture):
             self.assertNotIn(self.SECRET.encode(), data, path)
             self.assertNotIn(b"ANTHROPIC_API_KEY", data, path)
             self.assertNotIn(b"SYBERLABS_CHECK_ENV", data, path)
+
+
+class FailureNames(unittest.TestCase):
+    """A failed check's tail names the tests that failed, even when the runner printed them long before its summary.
+
+    The Build Thread that found this: three candidates each failed ``tests`` with ``# tests 986 / # pass 965 /
+    # fail 1`` in the tail and no record of which test failed, because node:test printed the ``not ok`` line
+    early and thousands of lines came after it.
+    """
+
+    FILLER = "".join(f"ok {n} - passes case {n}\n" for n in range(2, 600))  # far more than 4,096 characters
+
+    def run_output(self, text, exit_code=1, binary=None):
+        """Run a check that prints ``text`` (or writes the file ``binary``) and exits ``exit_code``."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = Path(folder.name) / "output.bin"
+        if binary is None:
+            source.write_bytes(text.encode())
+        else:
+            binary(source)
+        script = ("import shutil, sys; shutil.copyfileobj(open(sys.argv[1], 'rb'), sys.stdout.buffer); "
+                  "sys.stdout.flush(); sys.exit(int(sys.argv[2]))")
+        log = Path(folder.name) / "check.log"
+        result = runner.run_check([PY, "-c", script, str(source), str(exit_code)], Path(folder.name), dict(os.environ),
+                                  120, 64 * 1024 * 1024, log)
+        data = log.read_bytes()
+        self.assertEqual(data, source.read_bytes(), "the check printed exactly the fixture")
+        self.assertEqual(result["output_digest"], hashlib.sha256(data).hexdigest(),
+                         "the digest is still of the whole real output")
+        self.assertLessEqual(len(result["output_tail"]), MAX_TAIL_CHARS, "the record's bound, evolution.MAX_TAIL_CHARS")
+        return result, data.decode(errors="replace")
+
+    def test_a_node_test_failure_printed_early_is_named_before_the_tail(self):
+        text = ("TAP version 13\n# Subtest: dates\n    not ok 1 - formats a leap day\n      ---\n      ...\n"
+                "not ok 1 - dates\nok 2 - parses\nnot ok 3 - pending feature # TODO\n" + self.FILLER
+                + "1..986\n# tests 986\n# pass 965\n# fail 1\n")
+        self.assertNotIn("formats a leap day", text[-MAX_TAIL_CHARS:], "the plain tail would not name it")
+        result, whole = self.run_output(text)
+        self.assertEqual(result["state"], "failed")
+        tail = result["output_tail"]
+        self.assertTrue(tail.startswith("failures:\nnot ok 1 - formats a leap day\nnot ok 1 - dates\n--- output tail ---\n"),
+                        tail[:300])
+        self.assertNotIn("pending feature", tail, "a TAP TODO is not a failure")
+        self.assertTrue(whole.endswith(tail.split("--- output tail ---\n", 1)[1]), "the rest is the real tail")
+        self.assertTrue(tail.endswith("# tests 986\n# pass 965\n# fail 1\n"))
+        self.assertEqual(len(tail), MAX_TAIL_CHARS)
+
+    def test_pytest_failed_and_error_lines_are_named(self):
+        text = ("============================= test session starts ==============================\n"
+                "FAILED tests/test_money.py::test_rounds_half_even - assert 3 == 2\n"
+                "ERROR tests/test_db.py::test_connects - RuntimeError: no database\n"
+                "ERROR: usage message from a tool, not a test\n"
+                + "".join(f"tests/test_case_{n}.py::test_ok PASSED\n" for n in range(400))
+                + "==================== 1 failed, 399 passed, 1 error in 2.31s ====================\n")
+        result, _ = self.run_output(text)
+        head = result["output_tail"].split("--- output tail ---\n", 1)[0]
+        self.assertEqual(head, "failures:\nFAILED tests/test_money.py::test_rounds_half_even - assert 3 == 2\n"
+                               "ERROR tests/test_db.py::test_connects - RuntimeError: no database\n")
+        self.assertTrue(result["output_tail"].endswith("1 failed, 399 passed, 1 error in 2.31s ====================\n"))
+
+    def test_unittest_fail_and_error_blocks_are_named_and_its_summary_line_is_not(self):
+        sep, dash = "=" * 70, "-" * 70
+        text = (f"{sep}\nERROR: test_reads_config (tests.test_config.Config.test_reads_config)\n{dash}\n"
+                "Traceback (most recent call last):\nOSError: missing\n\n"
+                f"{sep}\nFAIL: test_totals (tests.test_report.Report.test_totals)\n{dash}\n"
+                "AssertionError: 4 != 5\n" + "ERROR: a message not after a separator\n" + "x" * 5000 + "\n"
+                f"{dash}\nRan 120 tests in 3.002s\n\nFAILED (failures=1, errors=1)\n")
+        result, _ = self.run_output(text)
+        head = result["output_tail"].split("--- output tail ---\n", 1)[0]
+        self.assertEqual(head, "failures:\nERROR: test_reads_config (tests.test_config.Config.test_reads_config)\n"
+                               "FAIL: test_totals (tests.test_report.Report.test_totals)\n")
+        self.assertTrue(result["output_tail"].endswith("FAILED (failures=1, errors=1)\n"))
+
+    def test_a_passing_check_is_unchanged_byte_for_byte(self):
+        """Exit 0: the plain last 4,096 characters, even when the output has lines that look like failures."""
+        text = "not ok 1 - flaky, retried\nFAILED tests/a.py::b\n" + self.FILLER + "# fail 0\n"
+        result, whole = self.run_output(text, exit_code=0)
+        self.assertEqual(result["state"], "passed")
+        self.assertEqual(result["output_tail"], whole[-MAX_TAIL_CHARS:])
+        short, whole = self.run_output("not ok 1 - x\nall fine\n", exit_code=0)
+        self.assertEqual(short["output_tail"], "not ok 1 - x\nall fine\n")
+
+    def test_a_failed_check_with_no_failure_line_keeps_the_plain_tail(self):
+        result, whole = self.run_output("npm ERR! missing script: test\n" + self.FILLER, exit_code=1)
+        self.assertEqual(result["output_tail"], whole[-MAX_TAIL_CHARS:])
+
+    def test_the_caps_hold_for_a_million_failures_and_a_line_with_no_newline(self):
+        def million(path):
+            with open(path, "wb") as out:
+                out.write(b"not ok 1 - " + b"n" * 300 + b"\n")
+                out.write(b"not ok 2 - short\n" * 999_999)
+                out.write(b"# fail 1000000\n")
+        result, _ = self.run_output(None, binary=million)
+        lines = result["output_tail"].split("\n")
+        self.assertEqual(lines[0], "failures:")
+        names = lines[1:1 + runner.MAX_FAILURES]
+        self.assertEqual(len(names[0]), runner.MAX_FAILURE_CHARS)
+        self.assertTrue(names[0].startswith("not ok 1 - nnn") and names[0].endswith("..."))
+        self.assertEqual(names[1:], ["not ok 2 - short"] * (runner.MAX_FAILURES - 1))
+        self.assertEqual(lines[1 + runner.MAX_FAILURES], "... and 999980 more")
+        self.assertTrue(result["output_tail"].endswith("not ok 2 - short\n# fail 1000000\n"))
+
+        def endless(path):
+            with open(path, "wb") as out:
+                out.write(b"not ok 7 - " + b"y" * (8 * 1024 * 1024))  # 8 MB, no newline at all
+        result, whole = self.run_output(None, binary=endless)
+        name, rest = result["output_tail"].split("\n--- output tail ---\n", 1)
+        self.assertEqual(name, "failures:\nnot ok 7 - " + "y" * (runner.MAX_FAILURE_CHARS - 14) + "...")
+        self.assertEqual(len(result["output_tail"]), MAX_TAIL_CHARS)
+        self.assertEqual(rest, "y" * len(rest))
+
+    def test_the_collector_keeps_bounded_memory_whatever_it_is_fed(self):
+        found = runner._Failures()
+        for _ in range(64):
+            found.feed(b"z" * 65536)  # 4 MB of one line
+            self.assertLessEqual(len(found._line), runner.FAILURE_LINE_BYTES)
+        found.feed(b"\n" + b"not ok 1 - a\n" * 10_000)
+        found.close()
+        self.assertEqual((len(found.names), found.count), (runner.MAX_FAILURES, 10_000))
+
+    def test_twenty_full_length_names_and_the_tail_still_fit(self):
+        text = "".join(f"not ok {n} - " + "w" * 400 + "\n" for n in range(25)) + self.FILLER + "# fail 25\n"
+        result, whole = self.run_output(text)
+        tail = result["output_tail"]
+        head, rest = tail.split("--- output tail ---\n", 1)
+        self.assertEqual(head.count("\n"), 1 + runner.MAX_FAILURES + 1, "header, twenty names, the count line")
+        self.assertIn("\n... and 5 more\n", head)
+        self.assertEqual(len(tail), MAX_TAIL_CHARS)
+        self.assertTrue(whole.endswith(rest) and rest.endswith("# fail 25\n") and len(rest) > 0)
+
+    def test_the_4096_boundary(self):
+        """A failing output of exactly 4,096 characters: preface plus the end of it, exactly 4,096 in all."""
+        start = "not ok 1 - boundary\n"
+        text = start + "b" * (MAX_TAIL_CHARS - len(start) - 1) + "\n"
+        self.assertEqual(len(text), MAX_TAIL_CHARS)
+        result, _ = self.run_output(text)
+        preface = "failures:\nnot ok 1 - boundary\n--- output tail ---\n"
+        self.assertEqual(result["output_tail"], preface + text[len(preface):])
+        self.assertEqual(len(result["output_tail"]), MAX_TAIL_CHARS)
+        # a preface of exactly 4,096 characters leaves no room, and none of the tail is appended
+        name = "x" * (MAX_TAIL_CHARS - len("failures:\n\n--- output tail ---\n"))
+        exact = runner._with_failures("the tail", [name], 1)
+        self.assertEqual(exact, "failures:\n" + name + "\n--- output tail ---\n")
+        self.assertEqual(len(exact), MAX_TAIL_CHARS)
+        self.assertEqual(len(runner._with_failures("the tail", [name + "more"], 1)), MAX_TAIL_CHARS)
+        self.assertEqual(runner._with_failures("the tail", [], 0), "the tail")
+
+
+class FailureNamesInTheRecord(Fixture):
+    def test_the_named_failures_pass_the_records_own_validation(self):
+        """Through a Build Thread: the evaluation record (``evolution.evaluation_record``) accepts the tail."""
+        self.commit()
+        script = ("import sys; sys.stdout.write(''.join('not ok %d - ' % n + 'v' * 300 + chr(10) for n in range(30))"
+                  " + 'ok' * 5000 + chr(10) + '# fail 30' + chr(10)); sys.exit(1)")
+        verdict = self.verdict(self.contract({"tests": {"argv": [PY, "-c", script]}}))
+        tail = verdict.checks[0].output_tail
+        self.assertEqual(verdict.checks[0].state, "failed")
+        self.assertTrue(tail.startswith("failures:\nnot ok 0 - vvv"), tail[:100])
+        self.assertIn("\n... and 10 more\n", tail)
+        self.assertTrue(tail.rstrip().endswith("# fail 30"), tail[-50:])  # text-mode stdout: CRLF on Windows
+        self.assertLessEqual(len(tail), MAX_TAIL_CHARS)
 
 
 class Console(Fixture):

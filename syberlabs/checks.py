@@ -6,6 +6,16 @@ this is sorted order), as argv lists without a shell, with a scrubbed
 environment, a per-check timeout, and an output cap. Output goes to a file,
 not memory; the record keeps a SHA-256 of all of it and a short tail.
 
+A test runner prints its summary last, so the tail of a long failing run holds
+the counts but not the names of the tests that failed. When a check does not
+pass, the runner's own failure lines (TAP and ``node:test`` ``not ok``, pytest
+``FAILED`` and ``ERROR``, unittest ``FAIL:`` and ``ERROR:``) are collected line
+by line while the output file is read for its digest, and the recorded tail
+starts with a ``failures:`` preface of at most 20 of them, each cut to 200
+characters, then as much of the real tail as still fits in the same 4,096
+characters. Nothing is added when no such line was printed, and a passing
+check's tail is the plain tail.
+
 A check named ``setup`` or ``install`` prepares the worktree (``npm ci``,
 ``cargo fetch``, a code generator): the fresh worktree has no ``node_modules``
 or build output, and name order runs it before ``tests``. When it does not
@@ -50,6 +60,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -73,6 +84,72 @@ SETUP_NAMES = ("setup", "install")
 # from the host's own environment; never from the contract, the candidate or the journal).
 CHECK_ENV = "SYBERLABS_CHECK_ENV"
 EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()
+# The failures preface of a check that did not pass: at most this many failure lines, each cut to this many
+# characters, and a count of the ones left out. The preface and the tail after it stay within MAX_TAIL_CHARS.
+MAX_FAILURES = 20
+MAX_FAILURE_CHARS = 200
+# Bytes of one output line kept for matching; the rest of a longer line is skipped, so a line with no newline
+# costs this much memory however long it is.
+FAILURE_LINE_BYTES = 1024
+_TAP_FAILURE = re.compile(r"not ok\b")                      # TAP and node:test: ``not ok 3 - name``
+_TAP_DIRECTIVE = re.compile(r"#\s*(?:todo|skip)\b", re.I)    # ``not ok ... # TODO`` is not a failure in TAP
+_PYTEST_FAILURE = re.compile(r"(?:FAILED|ERROR) [^\s(]")     # ``FAILED path::name``; not unittest's ``FAILED (``
+_UNITTEST_FAILURE = re.compile(r"(?:FAIL|ERROR): \S")         # ``FAIL: name (module.Class.name)``
+_UNITTEST_SEPARATOR = re.compile(r"={20,}")                  # unittest prints a line of '=' before each one
+
+
+class _Failures:
+    """The failure lines of one output stream, fed in chunks, kept in bounded memory.
+
+    ``names`` holds the first ``MAX_FAILURES`` matching lines, stripped and cut to ``MAX_FAILURE_CHARS``;
+    ``count`` is how many matched in all. A unittest ``FAIL:`` or ``ERROR:`` line counts only right after a
+    line of '=', which is how unittest introduces one, so a tool's own ``ERROR: ...`` message does not.
+    """
+
+    def __init__(self):
+        self.names: list[str] = []
+        self.count = 0
+        self._line = bytearray()
+        self._after_separator = False
+
+    def feed(self, chunk: bytes) -> None:
+        pieces = chunk.split(b"\n")
+        for piece in pieces[:-1]:
+            self._keep(piece)
+            self._end_line()
+        self._keep(pieces[-1])
+
+    def close(self) -> None:
+        if self._line:
+            self._end_line()
+
+    def _keep(self, piece: bytes) -> None:
+        room = FAILURE_LINE_BYTES - len(self._line)
+        if room > 0:
+            self._line += piece[:room]
+
+    def _end_line(self) -> None:
+        line = self._line.decode(errors="replace").strip()
+        self._line.clear()
+        after, self._after_separator = self._after_separator, bool(_UNITTEST_SEPARATOR.fullmatch(line))
+        if ((_TAP_FAILURE.match(line) and not _TAP_DIRECTIVE.search(line)) or _PYTEST_FAILURE.match(line)
+                or (after and _UNITTEST_FAILURE.match(line))):
+            self.count += 1
+            if len(self.names) < MAX_FAILURES:
+                self.names.append(line if len(line) <= MAX_FAILURE_CHARS else line[:MAX_FAILURE_CHARS - 3] + "...")
+
+
+def _with_failures(tail: str, names: list[str], count: int) -> str:
+    """``tail`` with a ``failures:`` preface naming ``names`` (and how many of ``count`` are left out), the
+    whole cut to ``MAX_TAIL_CHARS`` by dropping the start of ``tail``. ``tail`` itself when nothing matched."""
+    if not count:
+        return tail
+    lines = ["failures:", *names]
+    if count > len(names):
+        lines.append(f"... and {count - len(names)} more")
+    preface = ("\n".join(lines) + "\n--- output tail ---\n")[:MAX_TAIL_CHARS]
+    room = MAX_TAIL_CHARS - len(preface)
+    return preface + (tail[-room:] if room > 0 else "")
 
 
 def _environment(home: Path, candidate: str, base: str | None = None) -> dict:
@@ -155,12 +232,18 @@ def run_check(argv: list[str], cwd: Path, env: dict, timeout: int, max_output: i
                 state, code = "error", None
                 out.write(f"\n[syberlabs] output exceeded {max_output} bytes; the check does not count\n".encode())
     sha = hashlib.sha256()
+    failures = _Failures() if state != "passed" else None
     size = log.stat().st_size
     with open(log, "rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
             sha.update(chunk)
+            if failures is not None:
+                failures.feed(chunk)
         handle.seek(max(0, size - MAX_TAIL_CHARS * 4))
         tail = handle.read().decode(errors="replace")[-MAX_TAIL_CHARS:]
+    if failures is not None:
+        failures.close()
+        tail = _with_failures(tail, failures.names, failures.count)
     return {"state": state, "exit_code": code, "duration_ms": int((time.monotonic() - started) * 1000),
             "output_digest": sha.hexdigest(), "output_tail": tail}
 
