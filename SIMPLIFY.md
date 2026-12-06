@@ -1,7 +1,8 @@
 # Simplicity pass (2026-12-06)
 
-Branch `claude/nice-sagan-aqw29m`. Class R work only (refactors, dead-code deletion, lint config), except the CI
-lint job, which touches a gate definition and so waits for a human key (see "Conflicts" below).
+Branch `claude/nice-sagan-aqw29m`. Class R work only (refactors, dead-code deletion, lint config). The CI lint job
+touches a gate definition (Class C), so it was split out of this branch into its own pull request, which waits for a
+human key (see "Conflicts" below).
 
 **Result: no 2x cut.** Code lines went up 0.3%. The 2-4x target needs whole subsystems removed, and this
 repository's `AGENTS.md` says to keep those subsystems green and makes removing one an owner decision. What this pass
@@ -82,8 +83,8 @@ ratchet works per file and per rule, so a new complex function inside a file alr
 Reviewers should watch for that until the file comes off the list.
 
 `mypy --strict` runs over the 21 modules listed in `[tool.mypy] files`. Add each module to the list once it is clean.
-The `lint` extra pins `ruff==0.16.9` and `mypy==2.3.1`, the versions installed where this pass ran. `ci.yml` gains a
-`lint` job that runs `ruff check .` and `mypy`.
+The `lint` extra pins `ruff==0.16.9` and `mypy==2.3.1`, the versions installed where this pass ran. A `lint` job in
+`ci.yml` that runs `ruff check .` and `mypy` is drafted in a separate pull request (Class C).
 
 The cyclomatic-complexity skill is vendored at `.claude/skills/cyclomatic-complexity/`.
 
@@ -109,8 +110,8 @@ Not verified: Windows, CPython 3.11 and 3.12, PostgreSQL, the Compose cell, and 
 
 - The standard asks for a 2-4x cut. `AGENTS.md` "Scope discipline" says to keep the named subsystems green, and makes
   adding or removing a subsystem an owner decision. No subsystem was removed.
-- Adding the `lint` job to `.github/workflows/ci.yml` changes a gate definition (Class C). It is drafted on this
-  branch and needs Mateo's key (or Seth's, for technical canon) before it merges.
+- Adding the `lint` job to `.github/workflows/ci.yml` changes a gate definition (Class C). It was removed from this
+  branch and drafted as its own pull request, which needs Mateo's key (or Seth's, for technical canon) before it merges.
 - `tests/test_g6_bridge_mapping.py` pins the exact text of the server's reconcile route. That route stays a spelled-out
   `elif` branch rather than an entry in the operation table.
 - `README.md` (Class P) is unchanged.
