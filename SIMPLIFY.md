@@ -126,3 +126,58 @@ Not verified: Windows, CPython 3.11 and 3.12, PostgreSQL, the Compose cell, and 
   classes do not satisfy the `SearchProvider` protocol, and `featuremap.py`'s graph helpers have no annotations.
 - The ratchet list: 217 files.
 - Owner decisions on the candidate subsystems listed above.
+
+## Round 2 (2026-12-07): factory, eval and Builder removed
+
+The owner's round-2 dispatch made the owner decision the first round left open: remove the three candidate
+subsystems. It also asked for a fix of the two CodeQL alerts on this pull request.
+
+### Cuts
+
+| Cut | Removed | Lines removed (code, tests, docs) |
+|---|---|---|
+| `syberlabs/factory` (Space-Time Parsing) | the package, `syberlabs factory` CLI, `syberlabs/static/factory.html`, `examples/factory_self_check.py`, `tests/test_factory*.py`, the factory simulation campaign, `docs/FACTORY*.md`, `docs/architecture.declared.json` | 9,336 |
+| `syberlabs/eval` (SyberEval) | the package, `syberlabs eval` CLI, `tests/test_eval_*.py`, `tests/test_evaluation_worlds.py`, `docs/EVAL.md`, `docs/EVALUATION_WORLDS.md`, `RepairProvider`'s `feedback_filter` (eval was its only user) | 6,719 |
+| Builder substrate | `syberlabs/builder.py`, `syberwork/builder_http.py`, `builder_rows.py`, `coordination.py`, the `/api/builder/*` routes, `tests/test_builder_*.py` | 3,881 |
+
+- **Removed URLs:** every `/api/builder/...` GET and POST now answers 404 `not_found`. `actor_of` moved into
+  `server.py`. Other forbidden console reads still answer 403.
+- **Saved data still loads:** storage migrations 0004 and 0005 and their tables, `SNAPSHOT_TABLES` and the backup
+  groups are kept, so an existing database and snapshot open as before. The pre-registered `evals/` data is kept.
+- **Frozen files untouched:** `spec/` schemas and `spec/BUILDER.md`. `spec/GAPS.md` gains "closed by removal" notes
+  on entries 24, 25, 60, 62 and 67, which `tests.test_gaps` reads.
+- **Outside callers:** Syber's bench (`lib/bench/mine.mjs`, `lib/bench/swebench.mjs`, `test/bench-sets.test.mjs`)
+  writes the `syberlabs.eval/task.v1` schema. Nothing here reads it now. No code in Syber, MasterMind or
+  process-compiler imports the removed modules or calls `/api/builder`.
+- **Archive:** commit `3fb583c` (the round-1 head) holds the removed code. The tags `archive/factory-2026-12-07`,
+  `archive/eval-2026-12-07` and `archive/builder-2026-12-07` could not be pushed from this session (the proxy
+  refuses tag pushes).
+
+### CodeQL
+
+- `syberlabs/targets.py` (critical, SSRF at line 85): `_dialed_host` built a `urllib.request.Request` from a URL
+  not yet accepted, which CodeQL reads as a request to it. It now runs the same parsing steps `Request` runs
+  (`unwrap`, drop the fragment, split scheme, split host, unquote) and builds no request. Same answer as before
+  on 201,944 generated URLs. The allowlist check (`trusted_origin`) is unchanged.
+- `syberwork/server.py` (high, path injection at line 489): the static path is now the `ASSETS` key itself, never
+  the requested text, and `_static` resolves it and refuses anything outside `static/`.
+- No alert was dismissed.
+
+### Before and after (`git ls-files '*.py' '*.js' '*.mjs' '*.ts'`, lizard on non-test files, measured the same way both times)
+
+| Measure | Round-1 head | Round 2 | Original (`f5f4a1b`) |
+|---|---|---|---|
+| Code lines | 91,393 | 72,835 (-20.3%) | 91,120 |
+| Code files | 271 | 230 | 271 |
+| Functions (non-test) | 2,958 | 2,417 | |
+| Decision points (non-test) | 13,087 | 9,765 (-25%) | |
+| Functions over CC 10 (non-test) | 413 | 303 | |
+
+Against the original: 0.80x code lines. (The round-1 table above used a narrower lizard file set, so its
+complexity numbers are not comparable with these.)
+
+### Verified
+
+`ruff check .` clean; `mypy` clean (18 files); `scripts/g6_bridge_mapping_lint.py` ok; `conformance.run` matched
+23 golden traces; `unittest discover` 1,288 run, 1 failure: the Playwright test
+`test_the_purchase_order_path_completes_in_a_browser`, which fails the same way on the round-1 head on this machine.

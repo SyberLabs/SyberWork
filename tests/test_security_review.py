@@ -218,9 +218,10 @@ class ObserverCannotStallOrRead(unittest.TestCase):
                 self.assertEqual(status, 200)
         status, body = self.call("/api/me", "inv")
         self.assertEqual((status, body["name"]), (200, "inventory"))
-        # Builder views keep the builder's own status for a refusal (409), as its writes already did.
-        status, body = self.call(f"/api/builder/work/{self.case}", "inv")
-        self.assertEqual((status, body["error"]), (409, "forbidden"))
+        # The Builder API was removed (2026-12-07): its old address is not found, for an observer as for an operator.
+        for who in ("inv", "op"):
+            status, body = self.call(f"/api/builder/work/{self.case}", who)
+            self.assertEqual((status, body["error"]), (404, "not_found"))
 
 
 class BackupDoesNotFollowLinks(unittest.TestCase):

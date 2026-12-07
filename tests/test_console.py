@@ -495,20 +495,20 @@ class ConsoleReadScope(CellCase):
         sources = self.cell.json("/api/sources")[1]
         self.assertEqual((sources["odd"], sources["unset"], sources["closed"]), ({"roles": None}, {"roles": None}, {"roles": []}))
 
-    def test_a_refused_builder_read_keeps_its_status(self):
-        """Only the console's reads moved to 403; a builder GET refused as forbidden still answers 409."""
+    def test_a_refused_read_answers_403_and_the_removed_builder_api_404(self):
+        """A console read refused as forbidden answers 403; the Builder API was removed (2026-12-07) and is not found."""
         users = {"odd": {"hash": hashlib.sha256(b"token-odd").hexdigest(), "roles": "admin", "sources": []}}
         server = make_server(self.cell.work, users, port=0)
         server.RequestHandlerClass.log_message = lambda *args: None
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        for path, expected in (("/api/builder/policies", 409), ("/api/policies", 403)):
+        for path, expected in (("/api/builder/policies", (404, "not_found")), ("/api/policies", (403, "forbidden"))):
             with self.subTest(path):
                 request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", headers={"Authorization": "Bearer token-odd"})
                 with self.assertRaises(urllib.error.HTTPError) as refused:
                     urllib.request.urlopen(request, timeout=10)
-                self.assertEqual((refused.exception.code, json.loads(refused.exception.read())["error"]), (expected, "forbidden"))
+                self.assertEqual((refused.exception.code, json.loads(refused.exception.read())["error"]), expected)
 
     def test_listed_read_roles_are_the_ones_refresh_enforces(self):
         """The roles /api/sources lists are what refresh_fact checks: a credential without one is refused."""

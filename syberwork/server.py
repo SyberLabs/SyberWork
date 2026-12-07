@@ -16,7 +16,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from syberlabs.evolution import AUTOMATION_ROLES
 from syberlabs.planner import HttpPlanner
 
-from .builder_http import actor_of, dispatch_get, dispatch_post
 from .certificates import not_configured as certificates_not_configured
 from .core import Rejected, Work, digest
 
@@ -24,7 +23,7 @@ STATIC = Path(__file__).parent / "static"
 # The directory holding syberlabs/ and syberwork/. Explained rule modules are named relative to it.
 PACKAGES = Path(__file__).resolve().parents[1]
 # The console's files. Anything else under static/ is not served.
-ASSETS = {"app.js": "text/javascript", "model.js": "text/javascript", "style.css": "text/css"}
+ASSETS = {"index.html": "text/html", "app.js": "text/javascript", "model.js": "text/javascript", "style.css": "text/css"}
 # Who may read published policy bodies (GET /api/policies). An economic policy carries budget limits, so the
 # reader is an administrator or the approver role, and not an automation credential (model, compiled, search).
 # There is no separate policy-read role; model.js mirrors this to suggest an identity that can read them.
@@ -34,7 +33,7 @@ POLICY_READERS = frozenset({"admin", "manager"})
 # reads no case, contract, certificate or metric: those name every case's inputs, history and amounts.
 ATTEST_ONLY_ROLES = frozenset({"observer"})
 # The first path segments of the reads ``_case_reader`` guards.
-CASE_READS = (("metrics",), ("api", "cases"), ("api", "contracts"), ("api", "certificates"), ("api", "builder"))
+CASE_READS = (("metrics",), ("api", "cases"), ("api", "contracts"), ("api", "certificates"))
 # The largest request body read, and how long a POST refused before its body was read may take to send that body.
 MAX_BODY = 1024 * 1024
 REFUSED_BODY_SECONDS = 5
@@ -133,6 +132,23 @@ def _profile(user: dict[str, Any]) -> dict[str, Any]:
         if key in user:
             profile[key] = user[key]
     return profile
+
+
+def _asset(parts: list[str]) -> str | None:
+    """The static file a path names, as the ``ASSETS`` key itself, never the requested text."""
+    if not parts:
+        return "index.html"
+    return next((name for name in ASSETS if [name] == parts), None)
+
+
+def actor_of(user: dict) -> str:
+    """The identity the kernel compares (``approve``, ``commit``, evaluation, signoff): a registered principal's id,
+    else the configured user's name (``users`` keys are distinct). A display name is not an identity: two principals
+    named ``bot`` are two actors."""
+    found = user.get("principal_id") or user.get("name")
+    if not isinstance(found, str) or not found:
+        raise Rejected("unauthorized", "principal identity required")
+    return found
 
 
 def _guards_case_read(parts: list[str]) -> bool:
@@ -400,7 +416,7 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
             return [p for p in urlsplit(self.path).path.split("/") if p]
 
         def _api_read(self, parts, user):
-            """A JSON read under /api other than the builder's, or NOT_FOUND."""
+            """A JSON read under /api, or NOT_FOUND."""
             match parts:
                 case ["api", "me"]:
                     return _profile(user)
@@ -432,39 +448,29 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
             except Rejected as e:
                 self._json({"error": e.code, "detail": e.detail}, 404 if e.code == "unknown_case" else 409)
 
-        def _builder_read(self, user, parts):
-            outcome = dispatch_get(work, user, parts, urlsplit(self.path).query, self.headers.get("Last-Event-ID"))
-            if isinstance(outcome, dict):
-                self._json(outcome)
-            else:
-                self._sse(outcome)
-
         def _read(self, parts):
             user = self._user()
             if _guards_case_read(parts) and not _case_reader(user.get("roles", [])):
-                raise Rejected("forbidden", "a role beyond observer is required to read cases, contracts, certificates, metrics and builder views")
+                raise Rejected("forbidden", "a role beyond observer is required to read cases, contracts, certificates and metrics")
             if parts[:2] == ["metrics", "work_items"] and len(parts) in (2, 3):
                 return self._work_items(parts)
             if len(parts) == 2 and parts[0] == "metrics":
                 return self._metric(unquote(parts[1]))
-            if parts[:2] == ["api", "builder"]:
-                return self._builder_read(user, parts)
             found = self._api_read(parts, user)
             return self._json({"error": "not_found"}, 404) if found is NOT_FOUND else self._json(found)
 
         def do_GET(self):
             try:
                 parts = self._parts()
-                if not parts or parts == ["index.html"]:
-                    self._static("index.html", "text/html")
-                elif len(parts) == 1 and parts[0] in ASSETS:
-                    self._static(parts[0], ASSETS[parts[0]])
+                asset = _asset(parts)
+                if asset:
+                    self._static(asset)
                 else:
                     self._read(parts)
             except Rejected as e:
                 status = {"unauthorized": 401, "not_found": 404, "unknown_metric": 404}.get(e.code, 409)
-                if e.code == "forbidden" and self._parts()[:2] != ["api", "builder"]:
-                    status = 403  # a console read the principal's roles do not cover; the builder keeps its statuses
+                if e.code == "forbidden":
+                    status = 403  # a console read the principal's roles do not cover
                 self._json({"error": e.code, "detail": e.detail}, status)
             except Exception:
                 self._json({"error": "internal_error"}, 500)
@@ -485,10 +491,15 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
                         "observed_at_utc": when.replace("+00:00", "Z"), "version": version},
                        headers={"ETag": '"' + version + '"', "X-Record-Version": version})
 
-        def _static(self, name, mime):
-            body = (STATIC / name).read_bytes()
+        def _static(self, name):
+            root = os.path.realpath(STATIC)
+            path = os.path.realpath(os.path.join(root, name))
+            if not path.startswith(root + os.sep):
+                raise Rejected("not_found", "no such asset")
+            with open(path, "rb") as file:
+                body = file.read()
             self.send_response(200)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Type", ASSETS[name] + "; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             # default-src does not govern framing: frame-ancestors (and X-Frame-Options for older browsers) does.
@@ -496,20 +507,6 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
             self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(body)
-
-        def _sse(self, chunks):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Syber-Stream", "development-poll")
-            self.end_headers()
-            try:
-                for chunk in chunks:
-                    self.wfile.write(chunk.encode())
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                return
 
         def _ask_witness(self, call):
             """Ask the witness to sign this head. It appends to its own log; the case gets nothing."""
@@ -545,8 +542,6 @@ def make_server(work: Work, users, host: str = "127.0.0.1", port: int = 8766, *,
                     else:
                         result = _case_operation(call, operation)
                     return result
-                case ["api", "builder", *_]:
-                    return dispatch_post(work, user, parts, data)
             raise Rejected("forbidden", "route unavailable or admin role required")
 
         def do_POST(self):
