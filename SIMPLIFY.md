@@ -181,3 +181,45 @@ complexity numbers are not comparable with these.)
 `ruff check .` clean; `mypy` clean (18 files); `scripts/g6_bridge_mapping_lint.py` ok; `conformance.run` matched
 23 golden traces; `unittest discover` 1,288 run, 1 failure: the Playwright test
 `test_the_purchase_order_path_completes_in_a_browser`, which fails the same way on the round-1 head on this machine.
+
+## Round 3 (2026-12-08): structural pass
+
+The owner asked for "more", by collapsing structure rather than removing features. Class R work only (a refactor
+and a lint ratchet entry); nothing is removed that a user or a test sees.
+
+- **The store-class layer, inlined.** `syberwork/storage.py` held six thin classes (`ContractStore`, `PolicyStore`,
+  `ActionRegistry`, `SourceRegistry`, `CaseStore`, `EventStore`), each method one SQL statement, with
+  `syberwork/core.py` as their only caller. `Work` now runs those statements itself. The contract, action and
+  source installs share one `_publish` (the policy install keeps its own version checks): read the stored body
+  under the key, refuse a different one, insert once. The statements touch the same rows as before, and the refusal
+  codes and their order are unchanged.
+  `ReservationStore` stays: two test files drive it directly. One red-team test read an action through
+  `ActionRegistry`; it now reads the same row with the same `SELECT`. -131 code lines.
+- **Ratchet:** `syberwork/server.py` no longer breaks `PLR0912`, so that entry is gone.
+- **Looked at and kept:** jscpd (12 lines, 80 tokens) finds 414 duplicated lines in 72,000. The largest are the
+  unittest result classes in `scripts/g2`/`g3` (gate definitions, Class C) and the bridge red-team tests that G2
+  and G3 count by name; neither was touched. `vulture` at 60% finds no dead code outside HTTP handler overrides,
+  registered admission rules and protocol names. The SDK modules (`syberlabs/*`) are imported by tests and by
+  callers as a public surface, so merging small modules would change import paths.
+- **CodeQL:** `_document` and `_publish` build `SELECT`/`INSERT` text from table and column names that are string
+  literals at every call; values stay bound parameters.
+
+### Before and after (same commands as round 2)
+
+| Measure | Round 2 | Round 3 | Original (`f5f4a1b`) |
+|---|---|---|---|
+| Code lines | 72,835 | 72,704 (-0.2%) | 91,120 |
+
+Against the original: 0.80x. **2x is out of reach without removing features.** Candidates for the owner, with sizes
+(code + tests):
+
+| Candidate | Lines |
+|---|---:|
+| GitHits pilot: `githits.py`, `githits_pace.py`, `githits_cli_entry.py`, `query_guard.py`, `claude_code.py`, `scripts/pilot_dry_run.py`, `scripts/githits_engineering_smoke.py` and their tests | 12,115 |
+| Evolutionary search: `evolve.py`, `exchange.py`, `evolution.py`, `search.py`, `examples/evolve.py` and tests | 3,560 |
+| Benchmarks: `benchmarks/` and its scenario tests | 3,173 |
+| Experiment report: `experiment.py` and its tests (`metrics.py` stays; the cell's work-item view uses it) | 1,618 |
+| Reference ERP and its case study | 674 |
+
+AGENTS.md "Scope discipline" names most of these and says to keep them green, so each is an owner decision. All of
+them together would leave about 51,500 lines: 1.77x of the original, still short of 2x.

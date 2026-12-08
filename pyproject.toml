@@ -185,7 +185,7 @@ max-nested-blocks = 3
     "PLR0915", "PLR1702", "RET504", "SIM102", "SIM105"
 ]
 "syberwork/server.py" = [
-    "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "UP017"
+    "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0913", "UP017"
 ]
 "syberwork/storage.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "SIM105"]
 "syberwork/trace.py" = ["ANN204", "SIM117"]
