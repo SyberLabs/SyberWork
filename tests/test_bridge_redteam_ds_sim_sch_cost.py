@@ -38,7 +38,7 @@ import syberwork.core as core
 import tests.test_economic as economic
 from syberlabs.evidence import verified_reconciliation
 from syberwork.core import Rejected, Work, digest
-from syberwork.storage import ActionRegistry, ReservationStore
+from syberwork.storage import ReservationStore
 from syberwork.worker import run_available, run_once
 
 CONTRACT = {"id": "bridge-floors", "version": 1, "inputs": {"ticket": "string"},
@@ -231,7 +231,7 @@ class DigestAndIdentity(BridgeFloor):
                 with self.assertRaises(Rejected):
                     self.work.install_action("lookup-" + name, self.action(status_url=url))
                 with self.work.tx() as db:
-                    self.assertIsNone(ActionRegistry(db).get("lookup-" + name))
+                    self.assertIsNone(db.execute("SELECT body FROM actions WHERE name=?", ("lookup-" + name,)).fetchone())
         with self.assertRaisesRegex(Rejected, "invalid_action"):
             self.work.install_action("local-lookup", {"kind": "local", "status_url": base + "/status/{key}"})
 

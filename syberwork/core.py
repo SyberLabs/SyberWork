@@ -35,18 +35,31 @@ from syberlabs import metrics as work_metrics
 from syberlabs.planner import HttpPlanner, planning_context
 from syberlabs.targets import NoRedirect, credentialed_opener, guard_request, header_value_ok, trusted_origin
 from syberlabs.values import at_path
-from syberwork.storage import (
-    ActionRegistry,
-    CaseStore,
-    ContractStore,
-    EventStore,
-    PolicyStore,
-    ReservationStore,
-    SourceRegistry,
-    open_store,
-)
+from syberwork.storage import ReservationStore, open_store
 
 __all__ = ["METRIC_KEYS", "Rejected", "Work", "digest"]
+
+
+def _document(db, table: str, **key: object):
+    """The body row of one stored contract, policy, action or source, or ``None``."""
+    where = " AND ".join(f"{column}=?" for column in key)
+    return db.execute(f"SELECT body FROM {table} WHERE {where}", tuple(key.values())).fetchone()
+
+
+def _publish(db, table: str, key: dict, doc: dict, refusal: Rejected) -> None:
+    """Store an immutable document once under its key; the same key with another body is refused."""
+    prior = _document(db, table, **key)
+    if prior and prior["body"] != canonical(doc):
+        raise refusal
+    db.execute(f"INSERT OR IGNORE INTO {table} VALUES ({'?,' * len(key)}?)", (*key.values(), canonical(doc)))
+
+
+def _cases(db) -> list:
+    return db.execute("SELECT * FROM cases ORDER BY created DESC").fetchall()
+
+
+def _side(db, case_id: str) -> list:
+    return db.execute("SELECT seq, jcs, rule FROM event_side WHERE case_id=? ORDER BY seq", (case_id,)).fetchall()
 
 # The cell's own numbers, each counted from the store by ``Work.metric``. The service serves them at
 # ``GET /metrics/<key>`` (plus ``uptime_seconds``, which is the process's, not the store's).
@@ -229,11 +242,8 @@ class Work:
     def install_contract(self, doc: dict) -> None:
         doc = prepare_contract(doc)
         with self.tx() as db:
-            contracts = ContractStore(db)
-            row = contracts.get(doc["id"], doc["version"])
-            if row and row["body"] != canonical(doc):
-                raise Rejected("immutable_contract", "publish a new version")
-            contracts.insert_new(doc["id"], doc["version"], canonical(doc))
+            _publish(db, "contracts", {"id": doc["id"], "version": doc["version"]}, doc,
+                     Rejected("immutable_contract", "publish a new version"))
 
     def artifacts(self, contract_id: str, version: int) -> dict:
         with self.tx() as db:
@@ -251,17 +261,16 @@ class Work:
         if not isinstance(doc.get("version"), int) or not isinstance(doc.get("actions"), dict):
             raise Rejected("invalid_policy", "version and actions required")
         with self.tx() as db:
-            policies = PolicyStore(db)
-            current = policies.max_version()
-            prior = policies.get(doc["version"])
+            current = db.execute("SELECT max(version) AS v FROM policies").fetchone()["v"]
+            prior = _document(db, "policies", version=doc["version"])
             if prior and prior["body"] != canonical(doc):
                 raise Rejected("immutable_policy", "publish a new version")
             if current is not None and doc["version"] < current and not prior:
                 raise Rejected("policy_version", "new policy version must advance")
             if not prior and policy_has_economic(doc):
-                prior_docs = [json.loads(row["body"]) for row in policies.bodies()]
+                prior_docs = [json.loads(row["body"]) for row in db.execute("SELECT body FROM policies")]
                 validate_policy_budgets(doc, prior_docs)
-            policies.insert_new(doc["version"], canonical(doc))
+            db.execute("INSERT OR IGNORE INTO policies VALUES (?,?)", (doc["version"], canonical(doc)))
 
     def install_action(self, name: str, doc: dict) -> None:
         if doc.get("kind") not in ("local", "http", "economic_http"):
@@ -295,11 +304,8 @@ class Work:
         if not isinstance(no_write, list) or any(type(code) is not int or code not in (409, 412, 428) for code in no_write):
             raise Rejected("invalid_action", "no-write statuses must be explicit precondition rejections")
         with self.tx() as db:
-            actions = ActionRegistry(db)
-            prior = actions.get(name)
-            if prior and prior["body"] != canonical(doc):
-                raise Rejected("immutable_action", "action definitions cannot change while cases exist; use a new name")
-            actions.insert_new(name, canonical(doc))
+            _publish(db, "actions", {"name": name}, doc,
+                     Rejected("immutable_action", "action definitions cannot change while cases exist; use a new name"))
 
     def install_source(self, name: str, doc: dict) -> None:
         url = doc.get("url") if isinstance(doc.get("url"), str) else ""
@@ -315,18 +321,14 @@ class Work:
                 any(c in url.replace("{key}", "") for c in "{}")):
             raise Rejected("invalid_source", "source needs a fixed HTTPS or local URL with one {key} in its path")
         with self.tx() as db:
-            sources = SourceRegistry(db)
-            prior = sources.get(name)
-            if prior and prior["body"] != canonical(doc):
-                raise Rejected("immutable_source", "publish a new source name")
-            sources.insert_new(name, canonical(doc))
+            _publish(db, "sources", {"name": name}, doc, Rejected("immutable_source", "publish a new source name"))
 
     def create_case(self, contract_id: str, version: int, inputs: dict, actor: str) -> str:
         with self.tx() as db:
             contract = self._contract(db, contract_id, version)
             check_case_inputs(contract["inputs"], inputs)
             case_id = str(uuid.uuid4())
-            CaseStore(db).insert(case_id, contract_id, version, canonical(inputs), time.time())
+            db.execute("INSERT INTO cases VALUES (?,?,?,?,?)", (case_id, contract_id, version, canonical(inputs), time.time()))
             self._append(db, case_id, "case_created", {"actor": actor, "inputs": inputs, "contract": [contract_id, version]})
             return case_id
 
@@ -480,7 +482,7 @@ class Work:
             for event in history:
                 if event["kind"] != "effect_started" or event["body"]["proposal_id"] in rejected:
                     continue
-                action = ActionRegistry(db).get(event["body"]["action"])
+                action = _document(db, "actions", name=event["body"]["action"])
                 if action and json.loads(action["body"])["kind"] in ("http", "economic_http"):
                     raise Rejected("cancellation_denied", "an external effect was claimed; verify its outcome first")
             return self._append(db, case_id, "case_cancelled", {"actor": actor, "role": contract.get("cancel_role", "manager"), "reason": reason.strip()})
@@ -592,7 +594,7 @@ class Work:
     def refresh_fact(self, case_id: str, source: str, key: str, record_key: str, actor: str, roles: list[str]) -> dict:
         with self.tx() as db:
             self._case(db, case_id)
-            row = SourceRegistry(db).get(source)
+            row = _document(db, "sources", name=source)
             if not row:
                 raise Rejected("unknown_source", source)
             config = json.loads(row["body"])
@@ -712,7 +714,7 @@ class Work:
             if decision["status"] != "allowed":
                 self._append(db, case_id, "decision", {"proposal_id": proposal_id, "policy_version": policy["version"], "phase": "commit", **decision}, rule=full["rule"])
                 return {"decision": decision}
-            action = json.loads(ActionRegistry(db).get(proposal["action"])["body"])
+            action = json.loads(_document(db, "actions", name=proposal["action"])["body"])
             version_arg = action.get("version_arg")
             if (action["kind"] != "local" and version_arg in proposal["args"]
                     and not header_value_ok(str(proposal["args"][version_arg]))):
@@ -815,7 +817,7 @@ class Work:
             )
             history = self._events(db, row["case_id"])
             proposal = self._proposal(history, row["proposal_id"])
-            action = json.loads(ActionRegistry(db).get(proposal["action"])["body"])
+            action = json.loads(_document(db, "actions", name=proposal["action"])["body"])
             claim = next(event for event in history if event["kind"] == "effect_started" and event["body"]["proposal_id"] == row["proposal_id"])
             return {
                 "state": "leased",
@@ -870,7 +872,7 @@ class Work:
                 raise Rejected("reconciliation_denied", "no unresolved effect")
             if any(verified_reconciliation(e) and e["body"]["proposal_id"] == proposal_id for e in history):
                 raise Rejected("reconciliation_denied", "already reconciled")
-            config = json.loads(ActionRegistry(db).get(proposal["action"])["body"])
+            config = json.loads(_document(db, "actions", name=proposal["action"])["body"])
             status_url = config.get("status_url")
             if not status_url:
                 raise Rejected("reconciliation_unavailable", "action has no installed destination status lookup")
@@ -995,14 +997,14 @@ class Work:
 
     def list_cases(self) -> list[dict]:
         with self.tx() as db:
-            return [dict(row) for row in CaseStore(db).list_all()]
+            return [dict(row) for row in _cases(db)]
 
     # Read-only views of the published documents, for the console's studio. Each body is the stored,
     # immutable document; nothing here compiles, installs or changes one.
 
     def list_contracts(self) -> list[dict]:
         with self.tx() as db:
-            rows = ContractStore(db).list_all()
+            rows = db.execute("SELECT id, version, body FROM contracts ORDER BY id, version").fetchall()
         listed = []
         for row in rows:
             body = json.loads(row["body"])
@@ -1016,15 +1018,15 @@ class Work:
 
     def list_policies(self) -> list[dict]:
         with self.tx() as db:
-            rows = PolicyStore(db).list_all()
+            rows = db.execute("SELECT version, body FROM policies ORDER BY version").fetchall()
         return [{"version": row["version"], "body": json.loads(row["body"]), "digest": digest(json.loads(row["body"]))}
                 for row in rows]
 
     def registry(self, kind: str) -> dict:
         """Installed action or source definitions by name. They name credential variables, never hold them."""
         with self.tx() as db:
-            store = ActionRegistry(db) if kind == "actions" else SourceRegistry(db)
-            return {name: json.loads(body) for name, body in sorted(store.documents().items())}
+            rows = db.execute("SELECT name, body FROM actions" if kind == "actions" else "SELECT name, body FROM sources")
+            return {row["name"]: json.loads(row["body"]) for row in sorted(rows, key=lambda row: row["name"])}
 
     def metric(self, key: str) -> int:
         """One number about this cell, counted from the store in one transaction. Read only.
@@ -1048,7 +1050,7 @@ class Work:
                 return int(row["n"])
             if key == "cases_open":
                 count = 0
-                for row in CaseStore(db).list_all():
+                for row in _cases(db):
                     contract = self._contract(db, row["contract_id"], row["contract_version"])
                     history = self._events(db, row["id"])
                     clauses = self._acceptance(contract, history)
@@ -1084,7 +1086,7 @@ class Work:
         """Per-work-item metrics (``syberlabs.metrics``, docs/METRICS.md) over every case, or one: read in one
         transaction and folded by the same pure function the terminal uses. ``unknown`` is a value, never zero."""
         with self.tx() as db:
-            rows = CaseStore(db).list_all() if case_id is None else [self._case(db, case_id)]
+            rows = _cases(db) if case_id is None else [self._case(db, case_id)]
             events, contracts = [], {}
             for row in rows:
                 events += self._events(db, row["id"])
@@ -1219,7 +1221,7 @@ class Work:
         events = self._events(db, case_id)
         if not verify_events(events):
             return False
-        stored = EventStore(db).side_digests(case_id)
+        stored = {row["seq"]: row["jcs"] for row in _side(db, case_id)}
         for event in events:
             digest = stored.get(event["seq"])
             if isinstance(digest, str) and digest != envelope_jcs(event):
@@ -1265,8 +1267,7 @@ class Work:
         """
         with self.tx() as db:
             self._case(db, case_id)
-            rows = EventStore(db).side(case_id)
-            return [{"seq": row["seq"], "jcs": row["jcs"], "rule": row["rule"]} for row in rows]
+            return [{"seq": row["seq"], "jcs": row["jcs"], "rule": row["rule"]} for row in _side(db, case_id)]
 
     @staticmethod
     def _execute(action: dict, args: dict, key: str) -> dict:
@@ -1307,22 +1308,22 @@ class Work:
 
     @staticmethod
     def _case(db, case_id):
-        row = CaseStore(db).get(case_id)
+        row = db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
         if not row:
             raise Rejected("unknown_case", case_id)
         return row
 
     @staticmethod
     def _contract(db, contract_id, version):
-        row = ContractStore(db).get(contract_id, version)
+        row = _document(db, "contracts", id=contract_id, version=version)
         if not row:
             raise Rejected("unknown_contract", f"{contract_id}@{version}")
         return json.loads(row["body"])
 
     @staticmethod
     def _policy(db, version=None):
-        policies = PolicyStore(db)
-        row = policies.get(version) if version is not None else policies.latest()
+        row = (_document(db, "policies", version=version) if version is not None
+               else db.execute("SELECT body FROM policies ORDER BY version DESC LIMIT 1").fetchone())
         if not row:
             raise Rejected("unknown_policy", "install policy first")
         return json.loads(row["body"])
@@ -1330,7 +1331,8 @@ class Work:
     @staticmethod
     def _events(db, case_id):
         events = []
-        rows = EventStore(db).read(case_id)
+        rows = db.execute("SELECT case_id, seq, kind, body, at, previous, hash, at_json FROM events WHERE case_id=? "
+                          "ORDER BY seq", (case_id,)).fetchall()
         for row in rows:
             at = json.loads(row["at_json"]) if row["at_json"] is not None else row["at"]
             events.append({
@@ -1346,13 +1348,16 @@ class Work:
 
     @staticmethod
     def _append(db, case_id, kind, body, *, rule=None):
-        events = EventStore(db)
-        previous = events.previous(case_id)
+        previous = db.execute("SELECT seq, hash FROM events WHERE case_id=? ORDER BY seq DESC LIMIT 1",
+                              (case_id,)).fetchone()
         event = {"case_id": case_id, "seq": previous["seq"] + 1 if previous else 1, "kind": kind,
                  "body": body, "at": stamp(time.time()), "previous": previous["hash"] if previous else "0" * 64}
         event["hash"] = event_digest(event)
-        events.append(case_id, event["seq"], kind, canonical(body), event["at"], event["previous"], event["hash"], json.dumps(event["at"]))
-        events.append_side(case_id, event["seq"], envelope_jcs(event), rule if kind == "decision" else None)
+        db.execute("INSERT INTO events (case_id, seq, kind, body, at, previous, hash, at_json) VALUES (?,?,?,?,?,?,?,?)",
+                   (case_id, event["seq"], kind, canonical(body), event["at"], event["previous"], event["hash"],
+                    json.dumps(event["at"])))
+        db.execute("INSERT INTO event_side VALUES (?,?,?,?)",
+                   (case_id, event["seq"], envelope_jcs(event), rule if kind == "decision" else None))
         return event
 
     def _verified(self, db, case_id, proposal_id):
@@ -1443,7 +1448,7 @@ class Work:
             decision = next((e for e in history if e["kind"] == "decision" and e["body"].get("proposal_id") == proposal_id), None)
             if decision is None:
                 return None
-            side = next((row for row in EventStore(db).side(case_id) if row["seq"] == decision["seq"]), None)
+            side = next((row for row in _side(db, case_id) if row["seq"] == decision["seq"]), None)
             return {"seq": decision["seq"], "status": decision["body"]["status"], "reason": decision["body"]["reason"],
                     "phase": decision["body"].get("phase", "propose"), "rule": side["rule"] if side else None}
 
@@ -1503,9 +1508,8 @@ class Work:
         }
 
     def _context(self, contract, policy, history, proposal, now, db):
-        actions = ActionRegistry(db)
-        installed = actions.names()
-        configs = {name: json.loads(body) for name, body in actions.documents().items()}
+        configs = {row["name"]: json.loads(row["body"]) for row in db.execute("SELECT name, body FROM actions")}
+        installed = set(configs)
 
         def reserved(budget_id, asset):
             return ReservationStore(db).reserved_total(budget_id, asset)
