@@ -11,7 +11,6 @@ syberlabs experiment report --name githits-pilot --markdown         # the table 
 syberlabs experiment report --name githits-pilot --json             # every item, its threads, values and checks
 syberlabs experiment report --name githits-pilot --csv              # one row per item
 syberlabs experiment report --name githits-pilot --from-export receipts/*.json   # records from syberlabs export
-python examples/githits_ab.py [--route api|mcp]                     # the whole pipeline, a stand-in instead of a model
 ```
 
 An experiment runs the same work items through the factory more than once and changes one thing between the runs. Each run is a Build Thread; each thread is in one **arm**. The first consumer is the owner-approved GitHits pilot (2026-10-23), whose arms differ only in whether the Claude Code proposer has GitHits: since SyberWork #134 through the host's API client, `--githits` (`docs/CLAUDE_CODE.md`, "GitHits through the launcher"; `docs/GITHITS.md`, "The A/B report"), and before it through an MCP server, `--mcp-config` (`docs/CLAUDE_CODE.md`, "GitHits A/B through MCP"). The report reads both routes.
@@ -62,7 +61,7 @@ Every comparison is repeated per tag.
 
 The report also reads one go/no-go off the valid items: **the treatment delivers at least as many items as the baseline, and over the items delivered in both arms its median paired cost is lower.** "Delivered" is `accepted` by default and `reviewed` with `--delivered review`, the pilot's definition (the host's checks passed, and a person who was not told the arm passed the change; record each verdict with `syberlabs review --record`). The rule reads `not met` as soon as nothing is pending and the treatment delivered fewer items. It is undecided, never guessed, while any item's delivery is unknown (a review not yet recorded), while a pair delivered in both arms has no comparable price, or when no item was delivered in both arms.
 
-The rule is read overall and again per tag. They can disagree, and the per-tag reading is the one to pre-register: if GitHits saves a lot on items that need a library lookup and costs a little more on routine ones (it is called and has nothing to add), the median over all items can land on the routine side even though GitHits helped exactly where it should. `examples/githits_ab.py` shows this: its rule is not met overall and met on `needs_lookup`. Name the group the decision rests on before the first run.
+The rule is read overall and again per tag. They can disagree, and the per-tag reading is the one to pre-register: if GitHits saves a lot on items that need a library lookup and costs a little more on routine ones (it is called and has nothing to add), the median over all items can land on the routine side even though GitHits helped exactly where it should. Name the group the decision rests on before the first run.
 
 ## Checks
 
@@ -184,4 +183,3 @@ What leaves the factory is the report and the CSV. The journal, the prompts and 
 - The checks catch a label settled after the work began, an item outside the registered list, an unlabelled run of the same objective from the same commit, and a forgotten thread. They cannot catch a run made in another home, or one whose objective was reworded.
 - The arm check reads what the proposer recorded: the GitHits launcher's ledger and its MCP servers. It catches a treatment run without `--githits` (or whose GitHits server failed to connect), and a baseline given GitHits by either route. It cannot catch a proposer that misreports: a search-protocol adapter writes its own `signal`, so it could declare a ledger or a server it never had.
 - One week of items is a small sample. The report says how small, metric by metric; it does not turn a small sample into a finding.
-- `examples/githits_ab.py` runs every step with a stand-in instead of a model. On its default route (`--route api`), that is the real Claude Code proposer with a stand-in `claude` and a loopback GitHits; `--route mcp` uses a search-protocol stand-in that declares its MCP servers. Its numbers are invented to exercise the report and say nothing about GitHits.
