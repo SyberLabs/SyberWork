@@ -153,13 +153,16 @@ SKIP_ALWAYS = {"skip"}                                 # decorators that keep a 
 SKIP_SOMETIMES = {"skipIf", "skipUnless", "skipif"}    # ... under a condition
 EXPECTED_TO_FAIL = {"expectedFailure", "xfail"}        # the test runs, and passing is what fails it
 SKIP_CALLS = {"pytest.skip", "pytest.xfail"}           # with ``.skipTest(...)`` on anything and ``raise SkipTest``
-SKIP_ATTRIBUTES = {"__unittest_skip__", "__unittest_expecting_failure__"}
+SKIP_ATTRIBUTES = {"__unittest_skip__"}                # set on a class: none of its tests runs
+EXPECTING_FAILURE_ATTRIBUTES = {"__unittest_expecting_failure__"}  # set on a class: its tests run, and passing fails them
 SKIPPING_FIXTURES = {"setUp", "asyncSetUp", "setUpClass"}  # a skip raised here skips every test of the class
 SWALLOWED = {"AssertionError", "Exception", "BaseException"}
 ASSERTING_CALLS = {"pytest.raises", "pytest.warns", "pytest.fail"}
 SCRIPT_TEST_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 SCRIPT_SKIP = re.compile(r"\b(?:it|test|describe|suite|context)\.(?:skip|todo|only|fixme)\s*\(|\bx(?:it|describe|test)\s*\(")
-RENAMED = 0.6                 # two test names in one file this alike (difflib ratio) are one test, renamed
+RENAMED = 0.6                 # two tests in one file whose names and bodies are both this alike (difflib ratio) are one
+                              # test, renamed
+BODY_TOKENS = re.compile(r"\w+|[^\w\s]")  # how ``ast.dump`` of a test's body is cut up for that comparison
 MAX_NAMES = 8                 # test names listed in one finding; the claim counts the rest
 MAX_WEAKENED_FINDINGS = 40
 # The secret-added rule. The first pattern is ``syberlabs._patterns.SECRET``, copied because this file runs alone, by
@@ -800,15 +803,36 @@ def _test_assertions(names: _Scan, test) -> int:
     return total
 
 
+def _class_flags(node: ast.ClassDef, attributes: set) -> int:
+    """How many of ``attributes`` the class body sets to something other than a false constant."""
+    return sum(1 for item in node.body if isinstance(item, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id in attributes for target in item.targets)
+               and not (isinstance(item.value, ast.Constant) and not item.value.value))
+
+
+def _body(test) -> list:
+    """The tokens of ``ast.dump`` of a test's statements, which a rename is judged on. The dump holds no line
+    numbers, so the same body at another place in the file dumps the same."""
+    return BODY_TOKENS.findall("\n".join(ast.dump(statement) for statement in test.body))
+
+
+def _alike_bodies(old: dict, now: dict) -> bool:
+    """True when two tests' bodies are ``RENAMED`` alike (``difflib`` over their ``_body`` tokens)."""
+    matcher = difflib.SequenceMatcher(None, old["body"], now["body"], autojunk=False)
+    return matcher.real_quick_ratio() >= RENAMED and matcher.quick_ratio() >= RENAMED and matcher.ratio() >= RENAMED
+
+
 def tests_of(source: str) -> dict | None:
-    """``{qualified name: {"line", "skips", "always", "assertions"}}`` for the tests a Python source defines
-    (functions named ``test...`` at module level or in a class, not those nested in a function); None when the
-    source does not parse.
+    """``{qualified name: {"line", "skips", "always", "assertions", "body"}}`` for the tests a Python source
+    defines (functions named ``test...`` at module level or in a class, not those nested in a function); None when
+    the source does not parse.
 
     ``skips`` counts every marker in force for the test: its own decorators and those of the classes around it
     (a skip, a conditional skip, an expected failure), skip calls in its body, in its class's
-    ``setUp``/``setUpClass`` and in ``setUpModule``, and a class that sets ``__unittest_skip__``. ``always`` says
-    an unconditional skip is among them: the test never runs."""
+    ``setUp``/``setUpClass`` and in ``setUpModule``, and a class that sets ``__unittest_skip__`` or
+    ``__unittest_expecting_failure__``. ``always`` says an unconditional skip is among them: the test never runs.
+    A class that sets ``__unittest_expecting_failure__`` does not make it so: its tests run. ``body`` is
+    ``_body`` of the test."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -824,16 +848,16 @@ def tests_of(source: str) -> dict | None:
                 marks = [_marker(names, decorator) for decorator in node.decorator_list]
                 fixtures = sum(_skip_calls(names, item) for item in node.body
                                if isinstance(item, functions) and item.name in SKIPPING_FIXTURES)
-                flags = sum(1 for item in node.body if isinstance(item, ast.Assign)
-                            and any(isinstance(target, ast.Name) and target.id in SKIP_ATTRIBUTES for target in item.targets)
-                            and not (isinstance(item.value, ast.Constant) and not item.value.value))
-                walk(node.body, f"{prefix}{node.name}.", inherited + sum(1 for mark in marks if mark) + fixtures + flags,
-                     always or "always" in marks or bool(flags))
+                skipped = _class_flags(node, SKIP_ATTRIBUTES)
+                expecting = _class_flags(node, EXPECTING_FAILURE_ATTRIBUTES)
+                walk(node.body, f"{prefix}{node.name}.",
+                     inherited + sum(1 for mark in marks if mark) + fixtures + skipped + expecting,
+                     always or "always" in marks or bool(skipped))
             elif isinstance(node, functions) and node.name.startswith(TEST_PREFIX):
                 marks = [_marker(names, decorator) for decorator in node.decorator_list]
                 found[prefix + node.name] = {"line": node.lineno, "always": always or "always" in marks,
                                              "skips": inherited + sum(1 for mark in marks if mark) + _skip_calls(names, node),
-                                             "assertions": _test_assertions(names, node)}
+                                             "assertions": _test_assertions(names, node), "body": _body(node)}
 
     module_fixture = sum(_skip_calls(names, node) for node in tree.body if isinstance(node, functions) and node.name == "setUpModule")
     walk(tree.body, "", module_fixture, False)
@@ -878,8 +902,10 @@ def weakened_findings(before: dict, after: dict, severity: str = "medium") -> li
     are ``{path: tests_of(...)}`` for the changed test files on the base and in the candidate.
 
     A test is the same test when its file and qualified name are. One that kept its method name under another
-    class or in another changed file moved, and one whose name in the same file is ``RENAMED`` alike was
-    renamed; both are compared with what they became. One finding per file and rule."""
+    class or in another changed file moved, and one whose name and body in the same file are both ``RENAMED``
+    alike was renamed; both are compared with what they became. A new name that is alike but holds another body
+    is a new test, and the old one was removed. A test that was skipped only under a condition and is now
+    skipped always gained a skip, even when the number of markers is the same. One finding per file and rule."""
     missing, new, pairs = [], [], []
     for path in sorted(set(before) | set(after)):
         old, now = before.get(path) or {}, after.get(path) or {}
@@ -894,11 +920,12 @@ def weakened_findings(before: dict, after: dict, severity: str = "medium") -> li
         method = name.rsplit(".", 1)[-1]
         moved = next((item for item in sorted(new, key=lambda item: (item[0] != path, item))
                       if item[1].rsplit(".", 1)[-1] == method), None)
-        if moved is None:  # renamed in place: the most alike new name in the same file, if it is alike enough
+        if moved is None:  # renamed in place: the most alike new name in the same file whose name and body are alike enough
             alike = [(difflib.SequenceMatcher(None, method, item[1].rsplit(".", 1)[-1]).ratio(), item)
                      for item in new if item[0] == path]
+            alike = [(ratio, item) for ratio, item in alike
+                     if ratio >= RENAMED and _alike_bodies(before[path][name], after[item[0]][item[1]])]
             ratio, moved = max(alike, key=lambda pair: (pair[0], pair[1]), default=(0.0, None))
-            moved = moved if ratio >= RENAMED else None
         if moved is not None:
             missing.remove(entry)
             new.remove(moved)
@@ -907,7 +934,7 @@ def weakened_findings(before: dict, after: dict, severity: str = "medium") -> li
     for path, name in missing:
         grouped.setdefault(("test_removed", path), []).append((0, name))
     for path, name, old, now in pairs:
-        if now["skips"] > old["skips"]:
+        if now["skips"] > old["skips"] or (now["always"] and not old["always"]):
             grouped.setdefault(("test_skipped", path), []).append((now["line"], name))
         if now["assertions"] < old["assertions"]:
             grouped.setdefault(("assertions_removed", path), []).append((now["line"], f"{name} ({old['assertions']} to {now['assertions']})"))
@@ -965,6 +992,9 @@ def review(request: dict, *, block_weakened: bool = False) -> dict:
     findings += integrity[:MAX_INTEGRITY_FINDINGS]
     added = _added_lines(request)
     secrets = secret_findings({path: lines for path, lines in added.items() if path in changed})
+    # High first, so that lines which look like fixtures cannot push a generated key past the limit; sorted() is
+    # stable, so file and line order is kept within each severity.
+    secrets = sorted(secrets, key=lambda finding: finding["severity"] != "high")
     findings += secrets[:MAX_SECRET_FINDINGS]
     severity = "high" if block_weakened else "medium"
     before, after, compared = _test_sides(request, [p for p in changed if is_test_code(p)])

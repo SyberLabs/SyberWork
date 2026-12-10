@@ -793,6 +793,20 @@ class SecretAdded(unittest.TestCase):
         self.assertEqual(len(document["findings"]), critic_rules.MAX_SECRET_FINDINGS)
         self.assertIn("3 more secret-added finding(s) not listed", document["summary"])
 
+    def test_lines_that_look_like_fixtures_cannot_push_a_generated_key_past_the_limit(self):
+        """A full page of hand-typed shapes, then one that looks generated: the high finding is listed first, and
+        the low ones keep their file order after it. Both values are readable words, written from parts."""
+        hand_typed = "sk-" + "fixture-only-value"              # lower case only: it looks typed by hand
+        generated = "sk-ant-" + "NotARealKeyOnlyReadableWords"  # long and in both cases: it looks generated
+        lines = "".join(f"FIXTURE_{n} = '{hand_typed}'\n" for n in range(critic_rules.MAX_SECRET_FINDINGS))
+        document = critic_rules.review(_added_files({"src/keys.txt": lines + f"LAST = '{generated}'\n"}))
+        found = [(f["severity"], f["line"]) for f in document["findings"]]
+        self.assertEqual(len(found), critic_rules.MAX_SECRET_FINDINGS)
+        self.assertEqual(found[0], ("high", critic_rules.MAX_SECRET_FINDINGS + 1), "the generated key survives the limit")
+        self.assertEqual(found[1:], [("low", n) for n in range(1, critic_rules.MAX_SECRET_FINDINGS)], "file order within a severity")
+        self.assertIn("1 more secret-added finding(s) not listed", document["summary"])
+        self.assertNotIn(generated, json.dumps(document))
+
     def test_the_reviewer_and_its_tests_hold_no_such_line(self):
         root = Path(__file__).resolve().parents[1]
         for name in ("examples/critic_rules.py", "tests/test_critic.py"):
@@ -899,6 +913,32 @@ class WeakenedTests(unittest.TestCase):
         self.assertEqual(self.rules(self.compare("def test_a():\n    assert run()\n", pytest_style)), [("test_skipped", 5)],
                          "a test that had to pass and now has to fail")
 
+    def test_a_conditional_skip_made_unconditional_is_a_new_skip(self):
+        base = ("import unittest\n\n\nclass T(unittest.TestCase):\n    @unittest.skipIf(WINDOWS, 'posix only')\n"
+                "    def test_a(self):\n        self.assertTrue(run())\n")
+        candidate = base.replace("@unittest.skipIf(WINDOWS, 'posix only')", "@unittest.skip('posix only')")
+        self.assertEqual(self.rules(self.compare(base, candidate)), [("test_skipped", 6)],
+                         "one marker on each side, and the test no longer runs anywhere")
+        self.assertEqual(self.rules(self.compare(base, candidate, severity="high")), [("test_skipped", 6)])
+        self.assertEqual(self.compare(candidate, base), [], "a skip made conditional asks more of the test, not less")
+
+    def test_a_class_expected_to_fail_runs_its_tests(self):
+        base = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(run())\n"
+        known = ("\n\nclass Known(unittest.TestCase):\n    __unittest_expecting_failure__ = True\n\n"
+                 "    def test_known_defect(self):\n        self.assertEqual(broken(), 1)\n")
+        test = critic_rules.tests_of(base + known)["Known.test_known_defect"]
+        self.assertEqual((test["skips"], test["always"]), (1, False), "an expected failure is a marker, and the test runs")
+        for severity in ("medium", "high"):
+            self.assertEqual(self.compare(base, base + known, severity=severity), [],
+                             f"a new class expected to fail is a test, at {severity}")
+        for block in (False, True):
+            document = critic_rules.review(_added_files({"tests/test_known.py": base + known}), block_weakened=block)
+            self.assertEqual([f["claim"] for f in document["findings"] if f["claim"].startswith("test weakened")], [],
+                             f"a new file with a class expected to fail, block_weakened={block}")
+        flagged = base.replace("    def test_a", "    __unittest_expecting_failure__ = True\n\n    def test_a")
+        self.assertEqual(self.rules(self.compare(base, flagged)), [("test_skipped", 7)],
+                         "an existing test that had to pass and now has to fail")
+
     def test_a_test_that_moved_is_compared_where_it_went(self):
         old = {"tests/test_old.py": critic_rules.tests_of(WEAK_BASE)}
         renamed_class = {"tests/test_old.py": critic_rules.tests_of(WEAK_BASE.replace("class Orders", "class OrderTotals"))}
@@ -925,6 +965,20 @@ class WeakenedTests(unittest.TestCase):
                                 "    def test_refunds_are_idempotent(self):\n        assert refund()\n")
         [finding] = self.compare(base, replaced)
         self.assertIn("removes 1 test(s) that were on the base: Study.test_signoff_completes_the_case", finding["claim"])
+
+    def test_a_name_alike_with_another_body_is_a_removed_test(self):
+        base = "class T:\n    def test_foo_bar(self):\n        assert bar() == 1\n"
+        replaced = ("class T:\n    def test_foo_baz(self):\n"
+                    "        values = [word.upper() for word in ('alpha', 'beta', 'gamma')]\n"
+                    "        joined = '-'.join(values)\n"
+                    "        assert joined.startswith('ALPHA')\n")
+        old, now = critic_rules.tests_of(base)["T.test_foo_bar"], critic_rules.tests_of(replaced)["T.test_foo_baz"]
+        self.assertEqual((old["assertions"], now["assertions"]), (1, 1), "the same number of assertions on each side")
+        [finding] = self.compare(base, replaced)
+        self.assertEqual(self.rules([finding]), [("test_removed", None)])
+        self.assertIn("removes 1 test(s) that were on the base: T.test_foo_bar", finding["claim"])
+        self.assertEqual(self.compare(base, base.replace("test_foo_bar", "test_foo_baz")), [],
+                         "the same body under a name this alike is still a rename")
 
     def test_many_names_are_counted_not_listed(self):
         base = "class T:\n" + "".join(f"    def test_{n:02}(self):\n        assert run({n})\n" for n in range(12))
