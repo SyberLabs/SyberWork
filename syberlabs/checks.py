@@ -6,6 +6,17 @@ this is sorted order), as argv lists without a shell, with a scrubbed
 environment, a per-check timeout, and an output cap. Output goes to a file,
 not memory; the record keeps a SHA-256 of all of it and a short tail.
 
+A test runner prints its summary last, so the tail of a long failing run holds
+the counts but not the names of the tests that failed. When a check does not
+pass, the runner's own failure lines (TAP and ``node:test`` ``not ok``, pytest
+``FAILED`` and ``ERROR``, unittest ``FAIL:`` and ``ERROR:``) are collected line
+by line while the output file is read for its digest, and the recorded tail
+starts with a ``failures:`` preface of at most 20 of them, each cut to 200
+characters (control characters other than tab written as ``\\xNN`` first) and
+at most 1,024 characters of them in all, then as much of the real tail as
+still fits in the same 4,096 characters. Nothing is added when no such line
+was printed, and a passing check's tail is the plain tail.
+
 A check named ``setup`` or ``install`` prepares the worktree (``npm ci``,
 ``cargo fetch``, a code generator): the fresh worktree has no ``node_modules``
 or build output, and name order runs it before ``tests``. When it does not
@@ -50,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -73,6 +85,293 @@ SETUP_NAMES = ("setup", "install")
 # from the host's own environment; never from the contract, the candidate or the journal).
 CHECK_ENV = "SYBERLABS_CHECK_ENV"
 EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()
+# The failures preface of a check that did not pass: at most this many failure lines, each cut to this many
+# characters, and a count of the ones left out. The preface and the tail after it stay within MAX_TAIL_CHARS.
+MAX_FAILURES = 20
+MAX_FAILURE_CHARS = 200
+# The listed lines, each with its newline, take at most this many characters of the preface; the lines past it are
+# left out and counted, so at least about 3,000 characters of the real tail always follow the preface.
+MAX_FAILURE_LIST_CHARS = 1024
+# Control characters other than tab, written as ``\xNN`` in a kept line before it is cut, so a failure line cannot
+# carry a terminal escape sequence or a carriage return into the record or the views.
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+# The largest N a preface's ``... and N more`` line may state; ``failure_names`` refuses a preface with a larger one.
+# A check's output is capped at 1,048,576 bytes (checked every 50 ms) and a counted line takes at least seven bytes,
+# so a count the writer records stays far below it: a billion would need over 7 GB written between two checks.
+# N is written in ASCII digits with no leading zero, at most nine of them.
+MAX_FAILURE_COUNT = 999_999_999
+_OMITTED = re.compile(r"\.\.\. and ([1-9][0-9]{0,8}) more")
+# Bytes of one output line kept for matching; the rest of a longer line is skipped, so a line with no newline
+# costs this much memory however long it is.
+FAILURE_LINE_BYTES = 1024
+_TAP_FAILURE = re.compile(r"not ok\b")                      # TAP and node:test: ``not ok 3 - name``
+_PYTEST_FAILURE = re.compile(r"(?:FAILED|ERROR) [^\s(]")     # ``FAILED path::name``; not unittest's ``FAILED (``
+_UNITTEST_FAILURE = re.compile(r"(?:FAIL|ERROR): \S")         # ``FAIL: name (module.Class.name)``
+_UNITTEST_SEPARATOR = re.compile(r"={20,}")                  # unittest prints a line of '=' before each one
+# A colour sequence as a failure line holds it once ``escape_controls`` has run: ESC, written as ``\x1b``, then ``[``,
+# parameter bytes, intermediate bytes and a final byte (an ECMA-48 control sequence, CSI; SGR, which sets colours, is
+# the one ending in ``m``). Every byte after ESC is printable, so escaping leaves it as it was. ``_pytest_failure``
+# removes these before it matches ``_PYTEST_FAILURE``.
+_CSI_TEXT = re.compile(r"\\x1b\[[0-?]*[ -/]*[@-~]")
+# ``not ok ... # TODO`` and ``# SKIP`` are not failures in TAP. The directive is looked for in the kept part of a
+# line and in the part past FAILURE_LINE_BYTES, which is not kept (``_Directive``). The byte after the word must
+# have arrived and not be a word byte, so ``# TODO`` cut from ``x`` by a chunk boundary is not taken for a
+# directive; the end of the line is a boundary too (``_end_line`` feeds the newline). As the TAP specification
+# says, ``\#`` in a description is a literal ``#`` and ``\\`` a literal backslash, so a directive's ``#`` is one
+# with an even number of backslashes (none, or pairs) right before it. Every search starts where no run of
+# backslashes is cut, so the look-behind sees the whole run (``_Directive`` carries an odd run's escape itself).
+_TAP_DIRECTIVE_BYTES = re.compile(rb"(?<!\\)(?:\\\\)*#\s*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I)
+# The end of a piece that may be the start of a directive: an unescaped ``#``, a whitespace run of any length, and a
+# prefix of ``todo`` or ``skip`` (possibly the whole word, still waiting for the byte after it).
+_DIRECTIVE_PARTIAL = re.compile(rb"(?<!\\)(?:\\\\)*#\s*(t(?:o(?:d(?:o)?)?)?|s(?:k(?:i(?:p)?)?)?)?\Z", re.I)
+_SPACES = re.compile(rb"\s*")
+_WORD_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+class _Directive:
+    """Whether a TAP directive occurs in the not-kept part of one line, fed piece by piece, in constant memory.
+
+    The state between pieces is one of: idle (``word`` None); after ``#``, in a whitespace run of any length
+    (``word`` empty); ``matched`` bytes into ``todo`` or ``skip`` (``word`` that word), which with all four
+    matched waits for the byte after it. A directive is ``found`` when that byte is not a word byte. Inside a
+    piece the search is the compiled pattern; only a match cut by the piece's end is carried, as this state.
+    Idle, ``escaped`` says the piece ended in an odd run of backslashes, so the next piece's first byte is escaped:
+    a ``#`` there is a literal, and a backslash there completes a pair.
+    """
+
+    def __init__(self, before: bytes = b""):
+        self.found = False
+        self.word: bytes | None = None
+        self.matched = 0
+        self.escaped = False
+        self._partial(before)  # the kept part of the line: a directive it ends in the middle of, or an open escape
+
+    def feed(self, piece: bytes) -> None:
+        if self.found or not piece:
+            return
+        start = self._resume(piece)
+        if start is None:
+            return
+        # Searched as a slice, so the look-behind of the patterns cannot see the byte before ``start``: that byte is
+        # never an unpaired backslash (an escaped byte, a letter, whitespace, or the carried state).
+        rest = piece[start:]
+        if _TAP_DIRECTIVE_BYTES.search(rest):
+            self.found = True
+        else:
+            self._partial(rest)
+
+    def _partial(self, piece: bytes) -> None:
+        cut = _DIRECTIVE_PARTIAL.search(piece)
+        if cut is None:
+            self.word = None
+            self.escaped = (len(piece) - len(piece.rstrip(b"\\"))) % 2 == 1
+            return
+        self.escaped = False
+        prefix = (cut.group(1) or b"").lower()
+        self.word = b"" if not prefix else b"todo" if prefix[:1] == b"t" else b"skip"
+        self.matched = len(prefix)
+
+    def _resume(self, piece: bytes) -> int | None:
+        """Carry the state through the start of ``piece``. The index to search from when the state fell back to
+        idle; None when the piece ended inside the state or a directive was found."""
+        if self.word is None:
+            if self.escaped:  # the first byte is escaped by the backslash that ended the last piece
+                self.escaped = False
+                return 1
+            return 0
+        at = 0
+        if self.word == b"":
+            at = _SPACES.match(piece).end()
+            if at == len(piece):
+                return None
+            first = piece[at:at + 1].lower()
+            if first not in (b"t", b"s"):
+                self.word = None
+                return at
+            self.word, self.matched = (b"todo" if first == b"t" else b"skip"), 0
+        while self.matched < len(self.word):
+            if at == len(piece):
+                return None
+            if piece[at:at + 1].lower() != self.word[self.matched:self.matched + 1]:
+                self.word = None
+                return at
+            self.matched += 1
+            at += 1
+        if at == len(piece):
+            return None
+        self.word = None
+        if piece[at] in _WORD_BYTES:
+            return at
+        self.found = True
+        return None
+
+
+class _Failures:
+    """The failure lines of one output stream, fed in chunks, kept in bounded memory.
+
+    ``names`` holds the first ``MAX_FAILURES`` matching lines, stripped and cut to ``MAX_FAILURE_CHARS``;
+    ``count`` is how many matched in all. A unittest ``FAIL:`` or ``ERROR:`` line counts only right after a
+    line of '=', which is how unittest introduces one, so a tool's own ``ERROR: ...`` message does not.
+
+    Only the first ``FAILURE_LINE_BYTES`` of a line are kept. The rest of it is still searched for a TAP
+    ``# TODO`` or ``# SKIP`` directive by ``_Directive``, so a long ``not ok`` line whose directive comes late,
+    however it is split, is not counted as a failure.
+    """
+
+    def __init__(self):
+        self.names: list[str] = []
+        self.count = 0
+        self._line = bytearray()
+        self._after_separator = False
+        self._rest: _Directive | None = None  # the directive search of this line's not-kept part, once it has one
+
+    def feed(self, chunk: bytes) -> None:
+        pieces = chunk.split(b"\n")
+        for piece in pieces[:-1]:
+            self._keep(piece)
+            self._end_line()
+        self._keep(pieces[-1])
+
+    def close(self) -> None:
+        if self._line:
+            self._end_line()
+
+    def _keep(self, piece: bytes) -> None:
+        room = FAILURE_LINE_BYTES - len(self._line)
+        if room > 0:
+            self._line += piece[:room]
+        rest = piece[max(room, 0):]
+        if not rest:
+            return
+        if self._rest is None:
+            self._rest = _Directive(bytes(self._line))
+        self._rest.feed(rest)
+
+    def _end_line(self) -> None:
+        overflow = self._rest is not None
+        if overflow:
+            self._rest.feed(b"\n")  # the end of the line is the byte after a word that ended the line
+        # The kept part: whole, with its newline, when the line fitted; when it did not, a directive cut by its
+        # end was carried into ``_Directive`` and judged there.
+        directive = ((overflow and self._rest.found)
+                     or bool(_TAP_DIRECTIVE_BYTES.search(bytes(self._line) + (b"" if overflow else b"\n"))))
+        self._rest = None
+        line = self._line.decode(errors="replace").strip()
+        self._line.clear()
+        after, self._after_separator = self._after_separator, bool(_UNITTEST_SEPARATOR.fullmatch(line))
+        # The line as it would be written. A pytest line is judged on it, colour sequences removed, so a colourised
+        # ``FAILED`` counts, the line is shown with its escapes, and ``_writable_name`` asks the same of what it reads.
+        name = _cut_name(escape_controls(line))
+        if ((_TAP_FAILURE.match(line) and not directive)
+                or _pytest_failure(name) or (after and _UNITTEST_FAILURE.match(line))):
+            self.count += 1
+            if len(self.names) < MAX_FAILURES:
+                self.names.append(name)
+
+
+def _pytest_failure(name: str) -> bool:
+    """Whether ``name``, a line as the collector writes it (escaped by ``escape_controls``, cut by ``_cut_name``), is
+    a pytest ``FAILED`` or ``ERROR`` line once its colour sequences (``_CSI_TEXT``) are removed. pytest with colour on
+    writes ``<ESC>[31mFAILED<ESC>[0m path::<ESC>[1mname<ESC>[0m``: a sequence before the word, and a reset between
+    the word and its space. The collector and the reader ask this of the same written line, so they agree on every
+    one, a cut line and a line whose text spells ``\\x1b[`` with no ESC included. A line whose sequences push the
+    word past the cut is not counted: the written line could not show it."""
+    return bool(_PYTEST_FAILURE.match(_CSI_TEXT.sub("", name)))
+
+
+def escape_controls(text: str) -> str:
+    """``text`` with every control character but tab (C0, DEL and C1) written as ``\\xNN``. Applying it twice gives
+    what applying it once gives: the escapes it writes hold no control character."""
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _cut_name(name: str) -> str:
+    return name if len(name) <= MAX_FAILURE_CHARS else name[:MAX_FAILURE_CHARS - 3] + "..."
+
+
+def _with_failures(tail: str, names: list[str], count: int) -> str:
+    """``tail`` with a ``failures:`` preface naming the first of ``names`` that fit in ``MAX_FAILURE_LIST_CHARS``
+    (and how many of ``count`` are left out), the whole cut to ``MAX_TAIL_CHARS`` by dropping the start of
+    ``tail``. ``tail`` itself when nothing matched."""
+    if not count:
+        return tail
+    kept, used = [], 0
+    for name in names:
+        used += len(name) + 1
+        if used > MAX_FAILURE_LIST_CHARS:
+            break
+        kept.append(name)
+    lines = ["failures:", *kept]
+    if count > len(kept):
+        lines.append(f"... and {count - len(kept)} more")
+    preface = ("\n".join(lines) + "\n--- output tail ---\n")[:MAX_TAIL_CHARS]
+    room = MAX_TAIL_CHARS - len(preface)
+    return preface + (tail[-room:] if room > 0 else "")
+
+
+# A TAP directive in a failure line as the record holds it. The collector looks for ``_TAP_DIRECTIVE_BYTES`` in the
+# raw line; once its control characters are written as ``\xNN``, the only whitespace left between ``#`` and the word
+# is space and tab, and an escape starts with ``\``, which is not a word byte, as the control character was not.
+# The ``#`` must be unescaped here too. Escaping adds no backslash right before a ``#`` (each escape ends in a hex
+# digit) and removes none, so the run of backslashes before a ``#`` is the same in the raw line and in the name.
+_TAP_DIRECTIVE_TEXT = re.compile(r"(?<!\\)(?:\\\\)*#[ \t]*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I | re.A)
+# Decoding with ``errors="replace"`` never yields a surrogate code point; a record's JSON can still hold one.
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _writable_name(name: str) -> bool:
+    """Whether the collector could have written ``name`` as a failure line of a preface.
+
+    ``_Failures._end_line`` keeps a line only when it starts as one of the runner patterns say (``not ok`` at a word
+    boundary; ``FAILED`` or ``ERROR``, a space and neither whitespace nor ``(``, judged on the written line with its
+    colour sequences removed, ``_pytest_failure``; ``FAIL:`` or ``ERROR:``, a space and no whitespace), and a TAP line
+    only when it has no ``# TODO`` or ``# SKIP`` directive with an unescaped ``#``. It strips the line, so the
+    name neither starts nor ends with whitespace; ``escape_controls`` leaves no control character but tab; the decode
+    leaves no surrogate; ``_cut_name`` leaves at most ``MAX_FAILURE_CHARS`` characters. A directive is looked for only
+    where the character after its word is in the name and was not added by the cut: the collector may have kept the
+    line's first 1,024 bytes only, or the cut may have dropped that character, and then the name alone cannot say."""
+    if not name or len(name) > MAX_FAILURE_CHARS or name != name.strip():
+        return False
+    if _CONTROL.search(name) or _SURROGATE.search(name):
+        return False
+    if _TAP_FAILURE.match(name):
+        cut = len(name) == MAX_FAILURE_CHARS and name.endswith("...")
+        return not _TAP_DIRECTIVE_TEXT.search(name[:MAX_FAILURE_CHARS - 3] if cut else name)
+    return bool(_pytest_failure(name) or _UNITTEST_FAILURE.match(name))
+
+
+def failure_names(tail: str) -> list[str]:
+    """The lines of a recorded tail's ``failures:`` preface: the failure lines, then ``... and N more`` when
+    some were left out. ``[]`` for a tail without one, and for a tail whose preface ``_with_failures`` could not
+    have written from what ``_Failures`` collects.
+
+    A failed check whose output matched no failure line keeps its raw tail, as every record made before the preface
+    existed does, and that output can start with ``failures:``. So the preface is checked against what the writer
+    produces before any line of it is used: ``failures:`` first; then from 1 to ``MAX_FAILURES`` lines, each one the
+    collector could have written (``_writable_name``), that take at most ``MAX_FAILURE_LIST_CHARS`` characters with
+    their newlines; then, optionally, exactly ``... and N more`` with N from 1 to ``MAX_FAILURE_COUNT``; then the
+    first ``--- output tail ---`` line. The writer always lists the first collected line, since one line of at most
+    ``MAX_FAILURE_CHARS`` fits, so a preface with a count and no line is refused. It leaves a collected line out only
+    when ``MAX_FAILURES`` are listed or the next one does not fit, so a count after fewer lines is refused when a line
+    of ``MAX_FAILURE_CHARS`` would still have fitted. Any difference gives ``[]``. A raw tail that imitates writer
+    output exactly is still read: the record format cannot tell the two apart."""
+    if not tail.startswith("failures:\n") or "\n--- output tail ---\n" not in tail:
+        return []
+    lines = tail[len("failures:\n"):tail.index("\n--- output tail ---\n")].split("\n")
+    names, more = lines, []
+    counted = _OMITTED.fullmatch(lines[-1])
+    if counted:
+        if int(counted.group(1)) > MAX_FAILURE_COUNT:
+            return []
+        names, more = lines[:-1], [lines[-1]]
+    used = sum(len(name) + 1 for name in names)
+    if not names or len(names) > MAX_FAILURES or used > MAX_FAILURE_LIST_CHARS:
+        return []
+    if more and len(names) < MAX_FAILURES and used + MAX_FAILURE_CHARS + 1 <= MAX_FAILURE_LIST_CHARS:
+        return []
+    if not all(_writable_name(name) for name in names):
+        return []
+    return names + more
 
 
 def _environment(home: Path, candidate: str, base: str | None = None) -> dict:
@@ -155,12 +454,18 @@ def run_check(argv: list[str], cwd: Path, env: dict, timeout: int, max_output: i
                 state, code = "error", None
                 out.write(f"\n[syberlabs] output exceeded {max_output} bytes; the check does not count\n".encode())
     sha = hashlib.sha256()
+    failures = _Failures() if state != "passed" else None
     size = log.stat().st_size
     with open(log, "rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
             sha.update(chunk)
+            if failures is not None:
+                failures.feed(chunk)
         handle.seek(max(0, size - MAX_TAIL_CHARS * 4))
         tail = handle.read().decode(errors="replace")[-MAX_TAIL_CHARS:]
+    if failures is not None:
+        failures.close()
+        tail = _with_failures(tail, failures.names, failures.count)
     return {"state": state, "exit_code": code, "duration_ms": int((time.monotonic() - started) * 1000),
             "output_digest": sha.hexdigest(), "output_tail": tail}
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from syberlabs import critic
 from syberlabs import githits
 from syberlabs import metrics
 from syberlabs.build import ACT_CLASSES, Kit, hint
+from syberlabs.checks import MAX_FAILURE_CHARS, MAX_FAILURE_COUNT, MAX_FAILURES, escape_controls, failure_names
 from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
@@ -105,6 +107,120 @@ def _print_receipt(receipt) -> None:
     print(line)
     if receipt.hint:
         print("next: " + receipt.hint)
+
+
+# The failure names a human-readable view repeats at its very end, so a reader that keeps only the end of the output
+# (Syber's builder keeps the last 800 characters of ``propose``) still sees which tests failed. ``check``: at most
+# CHECK_FAILURES lines in all, each at most checks.MAX_FAILURE_CHARS characters. ``propose``: the last
+# PROPOSE_CANDIDATES failed candidates, each a header of at most PROPOSE_HEAD_CHARS characters, at most
+# PROPOSE_FAILURES lines of at most PROPOSE_LINE_CHARS and an omission line of at most OMITTED_CHARS, so one
+# candidate's lines stay within 800 characters: 150 + 5 x 120 + 32, with six newlines, is 788. Every limit here is in
+# UTF-16 code units (``_units``), the unit of the JavaScript ``.slice(-800)`` Syber's builder quotes with, so a line
+# of emoji or other characters past U+FFFF, two units each, cannot push the last candidate's header out of it.
+CHECK_FAILURES = MAX_FAILURES
+PROPOSE_CANDIDATES = 8
+PROPOSE_FAILURES = 5
+PROPOSE_HEAD_CHARS = 150
+PROPOSE_LINE_CHARS = 120
+# ``... and N more``: N is shown up to checks.MAX_FAILURE_COUNT and a larger sum as that number and '+', so the line,
+# indent included, is at most 25 characters; it is cut to OMITTED_CHARS as well.
+OMITTED_CHARS = 32
+_MORE = re.compile(r"\.\.\. and ([1-9][0-9]{0,8}) more")
+# The names are lines the failed check's own output printed (checks.py collects them from it), so both headings call
+# them runner-reported: they say what the runner printed, not what the host verified.
+CHECK_FAILURES_HEADING = "--- failures (runner-reported) ---"
+PROPOSE_FAILURES_HEADING = "no candidate passed; failing checks and runner-reported failure names, as recorded:"
+# SyberEval names every hidden check hidden.<name> (syberlabs.eval.tasks.HIDDEN_PREFIX); the propose block lists none.
+_HIDDEN_PREFIX = "hidden."
+
+
+def _units(char: str) -> int:
+    """UTF-16 code units of one Python character: two past U+FFFF (a surrogate pair), else one."""
+    return 2 if ord(char) > 0xFFFF else 1
+
+
+def _cut(text: str, limit: int) -> str:
+    """``text`` when it is at most ``limit`` UTF-16 code units long; else its longest start of at most ``limit - 3``
+    units and ``...``. The cut falls between Python characters, so it never splits a surrogate pair."""
+    if sum(_units(char) for char in text) <= limit:
+        return text
+    kept, used = [], 0
+    for char in text:
+        used += _units(char)
+        if used > limit - 3:
+            break
+        kept.append(char)
+    return "".join(kept) + "..."
+
+
+def _omitted(count: int, indent: str = "") -> str:
+    shown = str(count) if count <= MAX_FAILURE_COUNT else f"{MAX_FAILURE_COUNT}+"
+    return _cut(f"{indent}... and {shown} more", OMITTED_CHARS)
+
+
+def _named_failures(checks) -> tuple[list[tuple[str, str]], int]:
+    """``(check name, failure line)`` for each failure line in the recorded tails of the checks that did not pass,
+    read with ``checks.failure_names``, and how many more those records counted without listing. ``failure_names``
+    returns nothing from a tail whose preface the writer could not have written, and each line is escaped again here
+    with the writer's rule before any view prints it."""
+    named, more = [], 0
+    for check in checks:
+        if check["state"] in ("passed", "not_run"):
+            continue
+        for line in failure_names(check.get("output_tail") or ""):
+            counted = _MORE.fullmatch(line)
+            if counted:
+                more += int(counted.group(1))
+            else:
+                named.append((check["name"], escape_controls(line)))
+    return named, more
+
+
+def check_failures_block(checks) -> list[str]:
+    """The lines ``syberlabs check`` prints after every tail block: ``<check>: <failure line>`` for at most
+    ``CHECK_FAILURES`` failure lines across all checks, each cut to ``MAX_FAILURE_CHARS``, then ``... and N more``.
+    ``[]`` when no failing check recorded a failure line."""
+    named, more = _named_failures(checks)
+    if not named:
+        return []
+    shown = named[:CHECK_FAILURES]
+    more += len(named) - len(shown)
+    return ([CHECK_FAILURES_HEADING] + [_cut(f"{check}: {line}", MAX_FAILURE_CHARS) for check, line in shown]
+            + ([_omitted(more)] if more else []))
+
+
+def failed_candidates_block(views: list[dict]) -> list[str]:
+    """The lines ``syberlabs propose`` prints last when no candidate of the thread passed: for each candidate whose
+    recorded evaluation failed, its failing checks and up to ``PROPOSE_FAILURES`` failure lines read from the tails
+    the host recorded. Nothing is run. ``[]`` when a candidate passed or none failed. A SyberEval hidden check
+    (``hidden.<name>``) is not listed, nor are its failure lines."""
+    if any(view["evaluation"]["state"] == "passed" for view in views):
+        return []
+    failed = [view for view in views if view["evaluation"]["state"] == "failed"]
+    if not failed:
+        return []
+    lines = [PROPOSE_FAILURES_HEADING]
+    if len(failed) > PROPOSE_CANDIDATES:
+        lines.append(f"... {len(failed) - PROPOSE_CANDIDATES} earlier failed candidates not listed")
+        failed = failed[-PROPOSE_CANDIDATES:]
+    for view in failed:
+        bad = [check for check in view["evaluation"]["checks"]
+               if check["state"] != "passed" and not str(check["name"]).startswith(_HIDDEN_PREFIX)]
+        named = ", ".join(check["name"] if check["state"] == "failed" else f"{check['name']} ({check['state']})"
+                          for check in bad)
+        lines.append(_cut(f"{view['id']}: {named or 'failed'}", PROPOSE_HEAD_CHARS))
+        found, more = _named_failures(bad)
+        lines += [_cut(f"  {check}: {line}", PROPOSE_LINE_CHARS) for check, line in found[:PROPOSE_FAILURES]]
+        more += max(0, len(found) - PROPOSE_FAILURES)
+        if more:
+            lines.append(_omitted(more, "  "))
+    return lines
+
+
+def _printable(text: str) -> str:
+    """``text`` as the console can encode it (the stream was reconfigured at entry when it could be)."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
 
 
 def survive_unicode() -> None:
@@ -670,6 +786,11 @@ def _run(kit: Kit, args) -> int:
               + (f"; provider recommends {', '.join(search['recommended'])} (a signal, not a verdict)" if search["recommended"] else ""))
         if found:
             print(f"next: syberlabs check {found[-1].id}")
+        # Last, when no candidate of the thread passed: which checks failed and which tests, read from the evaluations
+        # the thread already recorded (a repair loop evaluates its candidates). Nothing is run again.
+        failed = failed_candidates_block(thread._views())
+        if failed:
+            print(_printable("\n".join(failed)))
     elif args.command == "check":
         verdict = thread.check(args.candidate, rerun=args.rerun)
         if args.rerun:
@@ -689,6 +810,12 @@ def _run(kit: Kit, args) -> int:
                     # not be is still given text it can encode.
                     tail = tail.encode(encoding, errors="replace").decode(encoding, errors="replace")
                     print(f"--- {result.name} output (tail) ---\n{tail}")
+            # After every tail block, the failure lines the host recorded at the head of the tails, labelled by
+            # check: a reader that keeps only the end of this output still sees which tests failed.
+            summary = check_failures_block([{"name": r.name, "state": r.state, "output_tail": r.output_tail}
+                                            for r in verdict.checks])
+            if summary:
+                print(_printable("\n".join(summary)))
         return 0 if verdict.acceptable else 1
     elif args.command == "findings":
         view = thread._view(args.candidate)
