@@ -127,31 +127,20 @@ Not verified: Windows, CPython 3.11 and 3.12, PostgreSQL, the Compose cell, and 
 - The ratchet list: 217 files.
 - Owner decisions on the candidate subsystems listed above.
 
-## Round 2 (2026-12-07): factory, eval and Builder removed
+## Round 2 (2026-12-07): two CodeQL fixes; the removal is a separate change
 
-The owner's round-2 dispatch made the owner decision the first round left open: remove the three candidate
-subsystems. It also asked for a fix of the two CodeQL alerts on this pull request.
+Round 2 first also removed `syberlabs/factory`, `syberlabs/eval` and the Builder substrate, with their CLI
+commands, the `/api/builder/*` routes, their tests and their docs (commit `620ee73`, about 19,900 lines). On
+2026-12-10 the owner decided to split that removal off: this pull request carries the refactor, the dead-code
+removal and the lint ratchet, and the removal is to be proposed again as its own pull request for its own decision.
 
-### Cuts
+A later commit on this branch restores the three subsystems, their CLI commands, the `/api/builder/*` routes,
+`RepairProvider`'s `feedback_filter`, their tests and docs, `docs/architecture.declared.json` and the `spec/GAPS.md`
+entries to their state on the round-1 head `3fb583c`. The only adaptations: `actor_of` goes back to
+`syberwork/builder_http.py`, and the `PLR0912` ratchet entry for `syberwork/server.py` comes back (see round 3).
+Commit `620ee73` stays in this branch's history and holds the removal for the later pull request.
 
-| Cut | Removed | Lines removed (code, tests, docs) |
-|---|---|---|
-| `syberlabs/factory` (Space-Time Parsing) | the package, `syberlabs factory` CLI, `syberlabs/static/factory.html`, `examples/factory_self_check.py`, `tests/test_factory*.py`, the factory simulation campaign, `docs/FACTORY*.md`, `docs/architecture.declared.json` | 9,336 |
-| `syberlabs/eval` (SyberEval) | the package, `syberlabs eval` CLI, `tests/test_eval_*.py`, `tests/test_evaluation_worlds.py`, `docs/EVAL.md`, `docs/EVALUATION_WORLDS.md`, `RepairProvider`'s `feedback_filter` (eval was its only user) | 6,719 |
-| Builder substrate | `syberlabs/builder.py`, `syberwork/builder_http.py`, `builder_rows.py`, `coordination.py`, the `/api/builder/*` routes, `tests/test_builder_*.py` | 3,881 |
-
-- **Removed URLs:** every `/api/builder/...` GET and POST now answers 404 `not_found`. `actor_of` moved into
-  `server.py`. Other forbidden console reads still answer 403.
-- **Saved data still loads:** storage migrations 0004 and 0005 and their tables, `SNAPSHOT_TABLES` and the backup
-  groups are kept, so an existing database and snapshot open as before. The pre-registered `evals/` data is kept.
-- **Frozen files untouched:** `spec/` schemas and `spec/BUILDER.md`. `spec/GAPS.md` gains "closed by removal" notes
-  on entries 24, 25, 60, 62 and 67, which `tests.test_gaps` reads.
-- **Outside callers:** Syber's bench (`lib/bench/mine.mjs`, `lib/bench/swebench.mjs`, `test/bench-sets.test.mjs`)
-  writes the `syberlabs.eval/task.v1` schema. Nothing here reads it now. No code in Syber, MasterMind or
-  process-compiler imports the removed modules or calls `/api/builder`.
-- **Archive:** commit `3fb583c` (the round-1 head) holds the removed code. The tags `archive/factory-2026-12-07`,
-  `archive/eval-2026-12-07` and `archive/builder-2026-12-07` could not be pushed from this session (the proxy
-  refuses tag pushes).
+What round 2 still contributes here is the fix of the two CodeQL alerts:
 
 ### CodeQL
 
@@ -163,24 +152,8 @@ subsystems. It also asked for a fix of the two CodeQL alerts on this pull reques
   the requested text, and `_static` resolves it and refuses anything outside `static/`.
 - No alert was dismissed.
 
-### Before and after (`git ls-files '*.py' '*.js' '*.mjs' '*.ts'`, lizard on non-test files, measured the same way both times)
-
-| Measure | Round-1 head | Round 2 | Original (`f5f4a1b`) |
-|---|---|---|---|
-| Code lines | 91,393 | 72,835 (-20.3%) | 91,120 |
-| Code files | 271 | 230 | 271 |
-| Functions (non-test) | 2,958 | 2,417 | |
-| Decision points (non-test) | 13,087 | 9,765 (-25%) | |
-| Functions over CC 10 (non-test) | 413 | 303 | |
-
-Against the original: 0.80x code lines. (The round-1 table above used a narrower lizard file set, so its
-complexity numbers are not comparable with these.)
-
-### Verified
-
-`ruff check .` clean; `mypy` clean (18 files); `scripts/g6_bridge_mapping_lint.py` ok; `conformance.run` matched
-23 golden traces; `unittest discover` 1,288 run, 1 failure: the Playwright test
-`test_the_purchase_order_path_completes_in_a_browser`, which fails the same way on the round-1 head on this machine.
+The round-2 measurements (code lines 91,393 -> 72,835) and local checks were taken with the removal in place. They
+no longer describe this branch and go with the removal's own pull request.
 
 ## Round 3 (2026-12-08): structural pass
 
@@ -195,8 +168,10 @@ and a lint ratchet entry); nothing is removed that a user or a test sees.
   codes and their order are unchanged.
   `ReservationStore` stays: two test files drive it directly. One red-team test read an action through
   `ActionRegistry`; it now reads the same row with the same `SELECT`. -131 code lines.
-- **Ratchet:** `syberwork/server.py` no longer breaks `PLR0912`, so that entry is gone.
-- **Looked at and kept:** jscpd (12 lines, 80 tokens) finds 414 duplicated lines in 72,000. The largest are the
+- **Ratchet:** with the Builder routes removed, `syberwork/server.py` no longer broke `PLR0912`, and round 3 dropped
+  that entry. The restore brings the routes and their branches back, so it puts the entry back as it was on `3fb583c`.
+- **Looked at and kept:** jscpd (12 lines, 80 tokens), run with the round-2 removal in place, found 414 duplicated
+  lines in 72,000. The largest are the
   unittest result classes in `scripts/g2`/`g3` (gate definitions, Class C) and the bridge red-team tests that G2
   and G3 count by name; neither was touched. `vulture` at 60% finds no dead code outside HTTP handler overrides,
   registered admission rules and protocol names. The SDK modules (`syberlabs/*`) are imported by tests and by
@@ -204,14 +179,12 @@ and a lint ratchet entry); nothing is removed that a user or a test sees.
 - **CodeQL:** `_document` and `_publish` build `SELECT`/`INSERT` text from table and column names that are string
   literals at every call; values stay bound parameters.
 
-### Before and after (same commands as round 2)
+### Size
 
-| Measure | Round 2 | Round 3 | Original (`f5f4a1b`) |
-|---|---|---|---|
-| Code lines | 72,835 | 72,704 (-0.2%) | 91,120 |
-
-Against the original: 0.80x. **2x is out of reach without removing features.** Candidates for the owner, with sizes
-(code + tests):
+Round 3 removed 131 code lines. The totals it was measured against (72,835 -> 72,704, 0.80x of the original
+91,120) assumed the round-2 removal and no longer describe this branch. **2x is out of reach without removing
+features.** Besides factory, eval and the Builder substrate (the separate removal above), candidates for the owner,
+with sizes (code + tests):
 
 | Candidate | Lines |
 |---|---:|
@@ -221,5 +194,4 @@ Against the original: 0.80x. **2x is out of reach without removing features.** C
 | Experiment report: `experiment.py` and its tests (`metrics.py` stays; the cell's work-item view uses it) | 1,618 |
 | Reference ERP and its case study | 674 |
 
-AGENTS.md "Scope discipline" names most of these and says to keep them green, so each is an owner decision. All of
-them together would leave about 51,500 lines: 1.77x of the original, still short of 2x.
+AGENTS.md "Scope discipline" names most of these and says to keep them green, so each is an owner decision.

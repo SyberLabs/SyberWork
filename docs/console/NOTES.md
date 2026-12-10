@@ -227,7 +227,7 @@ A malformed version in `/api/contracts/{id}/{version}[/artifacts]` is now `404 n
 
 `403` is new: a `GET` the principal's roles do not cover (`/api/policies`, `/api/actions`, admin
 `/api/sources`) now answers `403 forbidden` (it was `409`). `POST` refusals, such as an operator-only
-`POST /api/cases`, still answer `409`. (`/api/builder/*` was removed on 2026-12-07 and answers 404.) The console also reads
+`POST /api/cases`, still answer `409`, and `/api/builder/*` keeps its own statuses. The console also reads
 `GET /metrics/work_items` and `GET /metrics/work_items/{id}`, which already existed (`Work.work_items`,
 docs/METRICS.md); no branch in this stack adds a metrics route.
 
@@ -258,7 +258,7 @@ Gaps from #95, closed or still open:
 | Witness | **Closed for reading** (#115): `serve` opens the witness's log read-only when `SYBERWORK_WITNESS_LOG` and `SYBERWORK_WITNESS_PUBLIC` name it, and History draws what the server judged. **Closed for asking** (this branch): with `SYBERWORK_WITNESS_PORT` and `SYBERWORK_WITNESS_ROLE` also set, **Ask witness to sign** has `serve` send the history to the witness, for that role only (below) | `GET` and `POST /api/cases/{id}/witness` (`Work.witness_status`, `Work.request_witness`); `M.witnessView`, `can(…, 'witness_request')`; `ConsoleWitness`, `ConsoleWitnessRequest`; the browser walkthrough |
 | Certificate | **Closed for reading Build Thread certificates** (#121): with `SYBERWORK_CERTIFICATE_HOME` and `SYBERWORK_CERTIFICATE_PUBLIC`, `serve` verifies each file under `<home>/certificates` (signature, then the journal) and Studio → Certificates draws the verdicts. **Several keys** (this branch): the variable may list up to 8 keys for a rotation, and each signed row names the key that verified it. **Revocation** (this branch, on #122): `SYBERWORK_CERTIFICATE_REVOKED` lists certificate digests, and a listed one reads *revoked* under every key. **A case still has none**: History says so and links to Studio. **Validity window** (this branch, on #125): with `SYBERWORK_CERTIFICATE_MAX_AGE`, a certificate issued longer ago reads *expired*, one dated ahead of `serve`'s clock *not yet valid*. **Repository layer** (this branch, on #128): with `SYBERWORK_CERTIFICATE_REPOSITORY`, `serve` checks every signed certificate against that Git working tree, and one it does not hold reads *repository differs* | `GET /api/certificates` (`syberwork/certificates.py`); `M.certificateView`; `studioCertificates`, `witnessPanel` in `app.js`; `ConsoleCertificates`, `ConsoleCertificateKeys`, `ConsoleCertificateRevocation`, `ConsoleCertificateValidity`, `ConsoleCertificateRepository`, `test_a_case_has_no_certificate_route`, the browser walkthrough |
 | Admission before proposing | **Closed**: Propose → By hand binds arguments from the contract and asks the server what proposing would record now, before anything is written | `POST /api/cases/{id}/preview` (`Work.preview_admission`); `M.previewView`, `M.previewCurrent`; `ConsolePreview` |
-| Builder API (`/api/builder/*`) | Removed (2026-12-07) | the Builder substrate was cut; see docs/ROADMAP_STATUS.md |
+| Builder API (`/api/builder/*`) | Open | a separate surface, not part of this console |
 | Push updates | Open | there is no push: press `r` to reload |
 
 - **Deciding rule** (closed): the Flow step and the Propose card read
@@ -735,7 +735,7 @@ Gaps from #95, closed or still open:
   Neither is done here. It is a `POST` because the arguments are a JSON body. The Flow banner does not call it: the
   compiled step is proposed with exactly the bound arguments, and its forecast already comes from
   `model.js`.
-- **Push updates** remain open as listed. The Builder API was removed (2026-12-07).
+- The **Builder API** and **push updates** remain open as listed. No backend for them was added.
 - **Still readable by any principal, unchanged here**: contract budgets (`evolution.budget`, `prices`)
   through `GET /api/contracts/{id}/{v}` and `GET /api/cases/{id}`, and `POST /api/cases/{id}/replay`
   with any `policy_version`, which answers how that version would decide (decisions and reasons, not

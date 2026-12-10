@@ -21,7 +21,7 @@ syberwork = "syberwork.cli:main"
 syberlabs = "syberlabs.cli:main"
 
 [tool.setuptools]
-packages = ["syberwork", "syberlabs"]
+packages = ["syberwork", "syberlabs", "syberlabs.eval", "syberlabs.factory"]
 
 [tool.setuptools.package-data]
 syberwork = ["static/*", "examples/*.json"]
@@ -123,6 +123,7 @@ max-nested-blocks = 3
     "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
     "PLR1702", "UP035", "UP037"
 ]
+"syberlabs/builder.py" = ["ANN001", "C901", "PLR0912", "PLR0913", "PLR0915"]
 "syberlabs/canonical.py" = ["ANN401"]
 "syberlabs/certificate.py" = ["ANN001", "ANN204", "ANN401", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915"]
 "syberlabs/checks.py" = ["C901", "PLR0913", "PLR0915", "PLR1702"]
@@ -137,6 +138,17 @@ max-nested-blocks = 3
 "syberlabs/economic.py" = ["ANN001", "ANN201", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM108"]
 "syberlabs/ed25519.py" = ["ANN204", "UP037"]
 "syberlabs/errors.py" = ["ANN204"]
+"syberlabs/eval/arms.py" = ["ANN001", "ANN201", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR1702", "UP035"]
+"syberlabs/eval/cli.py" = ["ANN001", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"syberlabs/eval/gate.py" = ["ANN001", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"]
+"syberlabs/eval/report.py" = ["ANN001", "C901", "PIE808", "PLR0912", "PLR0915", "PLR1702", "RET504"]
+"syberlabs/eval/runner.py" = [
+    "ANN001", "ANN003", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM105",
+    "SIM115", "UP035"
+]
+"syberlabs/eval/score.py" = ["ANN001", "PLR0913", "RET504"]
+"syberlabs/eval/spec.py" = ["ANN202", "ANN401", "C901", "PLR0912", "PLR0915", "UP017"]
+"syberlabs/eval/tasks.py" = ["ANN202", "ANN401", "C901", "PLR1702", "SIM105"]
 "syberlabs/evidence.py" = ["ANN001", "ANN201", "ANN202"]
 "syberlabs/evolution.py" = ["ANN001", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "SIM102"]
 "syberlabs/evolve.py" = [
@@ -144,6 +156,27 @@ max-nested-blocks = 3
 ]
 "syberlabs/exchange.py" = ["ANN001", "ANN204", "PLR0913"]
 "syberlabs/experiment.py" = ["ANN001", "B905", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM114", "UP035"]
+"syberlabs/factory/__init__.py" = ["F822"]
+"syberlabs/factory/attest.py" = ["ANN001", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702"]
+"syberlabs/factory/autonomy_cli.py" = ["ANN001", "ANN201", "ANN202", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"syberlabs/factory/cli.py" = ["ANN001", "C901", "PLR0911", "PLR0912", "PLR0915", "PLR1702"]
+"syberlabs/factory/featuremap.py" = [
+    "ANN001", "ANN202", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"
+]
+"syberlabs/factory/features.py" = ["ANN001", "B905", "C901", "PLR0912", "PLR0913", "PLR0915", "SIM114"]
+"syberlabs/factory/harness.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PLR1702", "UP037"
+]
+"syberlabs/factory/ledger.py" = ["ANN202", "ANN204", "C901", "PLR0912", "PLR0915", "PLR1702"]
+"syberlabs/factory/loop.py" = [
+    "ANN001", "ANN202", "ANN204", "C901", "F401", "F841", "PLR0912", "PLR0913", "PLR0915", "SIM102"
+]
+"syberlabs/factory/policy.py" = ["ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "UP035"]
+"syberlabs/factory/space.py" = ["ANN001", "ANN204", "B007", "C901", "PLR0912", "PLR0915", "PLR1702", "RET504"]
+"syberlabs/factory/spec.py" = [
+    "ANN001", "ANN003", "ANN204", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "RET504", "SIM114"
+]
 "syberlabs/githits.py" = [
     "ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
     "PLR1702", "SIM105", "SIM117", "UP017", "UP037"
@@ -178,18 +211,22 @@ max-nested-blocks = 3
 "syberlabs/values.py" = ["ANN401"]
 "syberlabs/witness.py" = ["ANN001", "ANN204", "SIM105"]
 "syberwork/backup.py" = ["ANN001", "C901", "PLR1702", "SIM105"]
+"syberwork/builder_http.py" = ["ANN001", "ANN201", "C901", "PLR0911", "PLR0912", "PLR0913"]
+"syberwork/builder_rows.py" = ["ANN001", "ANN202", "C901", "PLR0911", "PLR0912", "PLR0913"]
 "syberwork/certificates.py" = ["ANN001", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR1702"]
 "syberwork/cli.py" = ["ANN001", "ANN201", "ANN202", "C901", "PLR0912", "PLR0915"]
+"syberwork/coordination.py" = ["ANN001", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "RET504"]
 "syberwork/core.py" = [
     "ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "ANN205", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913",
     "PLR0915", "PLR1702", "RET504", "SIM102", "SIM105"
 ]
 "syberwork/server.py" = [
-    "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0913", "UP017"
+    "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "UP017"
 ]
 "syberwork/storage.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "SIM105"]
 "syberwork/trace.py" = ["ANN204", "SIM117"]
 "syberwork/worker.py" = ["ANN001"]
+"tests/builder_fixtures.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202"]
 "tests/simulation/campaigns.py" = ["ANN001", "ANN202", "PLR0913"]
 "tests/simulation/cell.py" = ["ANN001", "ANN201", "ANN204"]
 "tests/simulation/peer.py" = ["ANN001", "ANN002", "ANN202", "ANN204", "SIM105"]
@@ -208,6 +245,10 @@ max-nested-blocks = 3
 "tests/test_bridge_redteam_floors.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "ANN204", "RET503"]
 "tests/test_bridge_redteam_pi_ab.py" = ["ANN001", "ANN201", "ANN202", "ANN204"]
 "tests/test_build_thread.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "B007", "B023"]
+"tests/test_builder_domain.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_builder_http.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_builder_migration.py" = ["ANN201"]
+"tests/test_builder_store.py" = ["ANN001", "ANN201", "ANN202"]
 "tests/test_cell.py" = ["ANN201", "ANN202", "B904"]
 "tests/test_certificate.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "E731"]
 "tests/test_checks.py" = ["ANN001", "ANN002", "ANN003", "ANN201"]
@@ -221,11 +262,18 @@ max-nested-blocks = 3
 "tests/test_economic.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "SIM117"]
 "tests/test_ed25519_keys.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "B023", "RET503"]
 "tests/test_enterprise_case_study.py" = ["ANN201"]
+"tests/test_eval_adversarial.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "B905", "SIM117"]
+"tests/test_eval_core.py" = ["ANN001", "ANN002", "ANN003", "ANN201"]
+"tests/test_eval_runner.py" = ["ANN001", "ANN201", "ANN204", "SIM117"]
+"tests/test_eval_score.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "B007", "B905", "PLR0913"]
+"tests/test_evaluation_worlds.py" = ["ANN001", "ANN201", "ANN202", "PLR0913"]
 "tests/test_evolution.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "PLR0913"]
 "tests/test_evolve.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "B023", "B905"]
 "tests/test_experiment.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN205", "PLR0913"]
 "tests/test_experiment_githits_api.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "PLR0913"]
 "tests/test_external_witness.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_factory.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "E731", "F401", "PLR0913"]
+"tests/test_factory_autonomy.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "E731", "F401", "PLR0913"]
 "tests/test_forget.py" = ["ANN001", "ANN201", "ANN204"]
 "tests/test_g2_bridge_quota_floor.py" = ["ANN001", "ANN003", "ANN201"]
 "tests/test_g3_bridge_adversarial_pass.py" = ["ANN001", "ANN002", "ANN201", "PLR0913"]
@@ -299,7 +347,10 @@ files = [
     "syberlabs/clock.py",
     "syberlabs/ed25519.py",
     "syberlabs/errors.py",
+    "syberlabs/eval/__init__.py",
     "syberlabs/events.py",
+    "syberlabs/factory/__init__.py",
+    "syberlabs/factory/__main__.py",
     "syberlabs/jcs.py",
     "syberlabs/mappings.py",
     "syberlabs/metrics.py",

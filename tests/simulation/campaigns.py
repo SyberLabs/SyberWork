@@ -1,14 +1,16 @@
-"""Three campaigns. Together they name every production module once.
+"""Four campaigns. Together they name every production module once.
 
 ``cell`` speaks to a real SyberWork HTTP server and its worker.
 ``kernel`` drives the SDK through Git, a journal, a witness log, and the
-same loopback origin. ``libraries`` calls
+same loopback origin. ``factory`` runs Space-Time Parsing and the autonomy
+slice on the fixture app (``tests.simulation.factory``). ``libraries`` calls
 the remaining modules and checks what they return. A name that is not a
 module, or a module named twice, fails ``tests.test_simulation``.
 """
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -39,6 +41,9 @@ CAMPAIGNS = {
         "syberwork.cli",
         "syberwork.smoke",
         "syberwork.certificates",
+        "syberwork.builder_http",
+        "syberwork.coordination",
+        "syberwork.builder_rows",
         "syberlabs.admission",
         "syberlabs.bindings",
         "syberlabs.canonical",
@@ -77,6 +82,21 @@ CAMPAIGNS = {
         "syberlabs.publish",
         "syberlabs.outcome",
     ),
+    "factory": (
+        "syberlabs.factory",
+        "syberlabs.factory.attest",
+        "syberlabs.factory.autonomy_cli",
+        "syberlabs.factory.cli",
+        "syberlabs.factory.featuremap",
+        "syberlabs.factory.features",
+        "syberlabs.factory.harness",
+        "syberlabs.factory.independence",
+        "syberlabs.factory.ledger",
+        "syberlabs.factory.loop",
+        "syberlabs.factory.policy",
+        "syberlabs.factory.space",
+        "syberlabs.factory.spec",
+    ),
     "libraries": (
         "syberlabs.mappings",
         "syberlabs.protocol",
@@ -89,10 +109,20 @@ CAMPAIGNS = {
         "syberlabs.inspector",
         "syberlabs.critic",
         "syberlabs.dashboard",
+        "syberlabs.builder",
         "syberlabs.certificate",
         "syberlabs.claude_code",
         "syberlabs.cli",
         "syberlabs.experiment",
+        "syberlabs.eval",
+        "syberlabs.eval.gate",
+        "syberlabs.eval.report",
+        "syberlabs.eval.runner",
+        "syberlabs.eval.score",
+        "syberlabs.eval.spec",
+        "syberlabs.eval.tasks",
+        "syberlabs.eval.arms",
+        "syberlabs.eval.cli",
     ),
 }
 
@@ -295,6 +325,9 @@ def run_cell() -> None:
         certificates = _expect(cell, "GET", "/api/certificates", operator, None, 200)
         if certificates.get("configured") is not False:
             raise AssertionError(certificates)
+        builder = cell.call("GET", "/api/builder/work/no-such", operator)
+        if builder[0] == 200:
+            raise AssertionError(builder)
 
         ping_policy = {
             "version": 2,
@@ -660,13 +693,24 @@ def _commands(root: Path) -> None:
 
 def run_libraries() -> None:
     """Every module the cell and the kernel do not already drive, with a real result."""
+    import hashlib
 
     from syberlabs.attest_reconcile_map import classify_attest_artifact
+    from syberlabs.builder import normalize_descriptor, project, structural_distance
     from syberlabs.certificate import check_payload
     from syberlabs.claude_code import instruction_file, third_party
     from syberlabs.critic import Invalid, is_critic, parse
     from syberlabs.dashboard import render_html
     from syberlabs.errors import Rejected
+    from syberlabs import eval as eval_package
+    from syberlabs.eval.arms import arm_digest
+    from syberlabs.eval.cli import add_parser
+    from syberlabs.eval.gate import Evidence, effect_without_admission
+    from syberlabs.eval.report import sign_test as report_sign_test
+    from syberlabs.eval.runner import run_id
+    from syberlabs.eval.score import sha256
+    from syberlabs.eval.spec import loads
+    from syberlabs.eval.tasks import set_digest
     from syberlabs.evolve import resolve_conflicts
     from syberlabs.experiment import sign_test
     from syberlabs.inspector import make_inspector
@@ -755,6 +799,21 @@ def run_libraries() -> None:
     if "<script>alert" in page or "&lt;script&gt;" not in page:
         raise AssertionError("the operator page did not escape the journal path")
 
+    descriptor = normalize_descriptor({
+        "intent": "record a review",
+        "interaction_model": "form",
+        "architecture": "cell",
+        "state_model": "case",
+        "data_model": "events",
+        "primary_abstraction": "proposal",
+        "distinguishing_claims": ["one chain"],
+        "structural_traits": ["hash"],
+    })
+    if structural_distance(descriptor, descriptor) != 0.0:
+        raise AssertionError("a descriptor is not identical to itself")
+    projected = project({"hypothesis_summary": "hidden reasoning"}, {"roles": ["intended_user"]})
+    if "hypothesis_summary" in projected:
+        raise AssertionError(projected)
     try:
         check_payload({})
     except Rejected as exc:
@@ -774,3 +833,26 @@ def run_libraries() -> None:
         raise AssertionError(helped.stderr[-400:])
     if sign_test(0, 0) is not None:
         raise AssertionError("a tied sign test produced a probability")
+    if eval_package.VERSION != "2":
+        raise AssertionError(eval_package.VERSION)
+    with tempfile.TemporaryDirectory() as folder:
+        verdict = effect_without_admission(Evidence(bundle={}, folder=Path(folder), events=[], contract={}))
+    if verdict["verdict"] != "pass":
+        raise AssertionError(verdict)
+    if report_sign_test([])["n"] != 0:
+        raise AssertionError(report_sign_test([]))
+    if run_id("task", "arm", 1) != "task.arm.s1":
+        raise AssertionError(run_id("task", "arm", 1))
+    # A file in a temporary folder, not NamedTemporaryFile: Windows refuses a second open of a file still held open.
+    with tempfile.TemporaryDirectory() as folder:
+        sample = Path(folder) / "sample.bin"
+        sample.write_bytes(b"simulation")
+        digest = sha256(sample)
+    if digest != hashlib.sha256(b"simulation").hexdigest():
+        raise AssertionError(digest)
+    if loads('{"ok": true}') != {"ok": True}:
+        raise AssertionError("strict JSON loads changed")
+    if len(set_digest({})) != 64 or len(arm_digest({"kind": "single"})) != 64:
+        raise AssertionError("eval digests are not 64 hex characters")
+    parser = argparse.ArgumentParser(prog="syberlabs")
+    add_parser(parser.add_subparsers(dest="command"))

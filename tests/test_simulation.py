@@ -18,6 +18,7 @@ from syberwork.core import Work
 
 from tests.simulation.campaigns import run_cell, run_kernel, run_libraries
 from tests.simulation.catalog import gaps
+from tests.simulation.factory import run_factory
 from tests.simulation.cell import Cell
 
 
@@ -37,6 +38,9 @@ class Campaigns(unittest.TestCase):
 
     def test_libraries(self):
         run_libraries()
+
+    def test_factory(self):
+        run_factory()
 
 
 class KnownDefects(unittest.TestCase):
