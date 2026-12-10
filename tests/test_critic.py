@@ -975,23 +975,10 @@ class WeakenedTests(unittest.TestCase):
         self.assertEqual(self.rules(self.compare(base, flagged)), [("test_skipped", 7)],
                          "an existing test that had to pass and now has to fail")
 
-    def test_a_new_test_whose_fixture_always_skips_never_runs(self):
-        """A skip as a plain statement of ``setUp``, ``asyncSetUp``, ``setUpClass`` or ``setUpModule`` keeps the new
-        test from ever running, as a new ``@skip`` does, so the option refuses it. A skip there under a condition
-        leaves a test that runs where the condition holds, and is not reported for a new test."""
-        head = "import unittest\n\n\nclass T(unittest.TestCase):\n"
-        test = "\n    def test_a(self):\n        self.assertTrue(run())\n"
-        always = {
-            "setUp": head + "    def setUp(self):\n        self.skipTest('later')\n" + test,
-            "asyncSetUp": head.replace("TestCase", "IsolatedAsyncioTestCase") + "    async def asyncSetUp(self):\n        self.skipTest('later')\n" + test,
-            "setUpClass": head + "    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('later')\n" + test,
-            "pytest.skip": "import pytest\n" + head + "    def setUp(self):\n        prepare()\n        pytest.skip('later')\n" + test,
-            "setUpModule": head + test + "\n\ndef setUpModule():\n    raise unittest.SkipTest('later')\n"}
-        sometimes = {
-            "if": head + "    def setUp(self):\n        if not HAS_DB:\n            self.skipTest('needs the database')\n" + test,
-            "try": head + "    def setUp(self):\n        try:\n            connect()\n        except OSError:\n            self.skipTest('no database')\n" + test,
-            "setUpModule if": head + test + "\n\ndef setUpModule():\n    if not READY:\n        raise unittest.SkipTest('not ready')\n"}
-
+    def assert_new_test_never_runs(self, always: dict, sometimes: dict):
+        """Each source in ``always`` defines ``T.test_a`` as a new test that never runs: a high ``test_skipped``
+        finding with the option, a medium one without it. Each in ``sometimes`` counts one marker and runs where its
+        condition holds: no finding, even with the option."""
         def weakened(source, block):
             document = critic_rules.review(_added_files({"tests/test_fixture.py": source}), block_weakened=block)
             check_schema(document, "finding.schema.json")
@@ -1010,10 +997,53 @@ class WeakenedTests(unittest.TestCase):
                 test_a = critic_rules.tests_of(source)["T.test_a"]
                 self.assertEqual((test_a["skips"], test_a["always"]), (1, False), "counted as a marker, and the test can run")
                 self.assertEqual(weakened(source, True)[0], [], "a new test that runs under a condition is a test")
+
+    def test_a_new_test_whose_fixture_always_skips_never_runs(self):
+        """A skip as a plain statement of ``setUp``, ``asyncSetUp``, ``setUpClass`` or ``setUpModule`` keeps the new
+        test from ever running, as a new ``@skip`` does, so the option refuses it; so does ``pytest.xfail(...)`` there,
+        which ends the test before it starts. A skip there under a condition leaves a test that runs where the
+        condition holds, and is not reported for a new test."""
+        head = "import unittest\n\n\nclass T(unittest.TestCase):\n"
+        test = "\n    def test_a(self):\n        self.assertTrue(run())\n"
+        always = {
+            "setUp": head + "    def setUp(self):\n        self.skipTest('later')\n" + test,
+            "asyncSetUp": head.replace("TestCase", "IsolatedAsyncioTestCase") + "    async def asyncSetUp(self):\n        self.skipTest('later')\n" + test,
+            "setUpClass": head + "    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('later')\n" + test,
+            "pytest.skip": "import pytest\n" + head + "    def setUp(self):\n        prepare()\n        pytest.skip('later')\n" + test,
+            "pytest.xfail": "import pytest\n" + head + "    def setUp(self):\n        pytest.xfail('a known defect')\n" + test,
+            "setUpModule": head + test + "\n\ndef setUpModule():\n    raise unittest.SkipTest('later')\n"}
+        sometimes = {
+            "if": head + "    def setUp(self):\n        if not HAS_DB:\n            self.skipTest('needs the database')\n" + test,
+            "try": head + "    def setUp(self):\n        try:\n            connect()\n        except OSError:\n            self.skipTest('no database')\n" + test,
+            "pytest.xfail if": "import pytest\n" + head + "    def setUp(self):\n        if WINDOWS:\n            pytest.xfail('posix only')\n" + test,
+            "setUpModule if": head + test + "\n\ndef setUpModule():\n    if not READY:\n        raise unittest.SkipTest('not ready')\n"}
+        self.assert_new_test_never_runs(always, sometimes)
         conditional = sometimes["if"]
         made_unconditional = conditional.replace("        if not HAS_DB:\n            self.skipTest", "        self.skipTest")
         self.assertEqual(self.rules(self.compare(conditional, made_unconditional)), [("test_skipped", 8)],
                          "an existing test whose fixture's skip loses its condition no longer runs anywhere")
+
+    def test_a_new_test_that_stops_itself_before_asserting_never_runs(self):
+        """A test whose own body skips, or calls ``pytest.xfail(...)``, as a plain statement before any assertion
+        never asserts anything, as a new ``@skip`` test does not. Under a condition it is a test, and so is one that
+        asserts first and then skips: it has asserted something."""
+        head = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+        rest = "        self.assertTrue(run())\n"
+        always = {
+            "skipTest": head + "        self.skipTest('later')\n" + rest,
+            "after a statement": head + "        prepare()\n        self.skipTest('later')\n" + rest,
+            "raise SkipTest": head + "        raise unittest.SkipTest('later')\n" + rest,
+            "pytest.skip": "import pytest\n" + head + "        pytest.skip('later')\n" + rest,
+            "pytest.xfail": "import pytest\n" + head + "        pytest.xfail('a known defect')\n" + rest}
+        sometimes = {
+            "if": head + "        if not HAS_DB:\n            self.skipTest('needs the database')\n" + rest,
+            "after an assertion": head + rest + "        self.skipTest('the rest later')\n",
+            "pytest.xfail if": "import pytest\n" + head + "        if WINDOWS:\n            pytest.xfail('posix only')\n" + rest}
+        self.assert_new_test_never_runs(always, sometimes)
+        conditional = sometimes["if"]
+        made_unconditional = conditional.replace("        if not HAS_DB:\n            self.skipTest", "        self.skipTest")
+        self.assertEqual(self.rules(self.compare(conditional, made_unconditional)), [("test_skipped", 5)],
+                         "an existing test whose own skip loses its condition no longer runs anywhere")
 
     def test_a_test_that_moved_is_compared_where_it_went(self):
         old = {"tests/test_old.py": critic_rules.tests_of(WEAK_BASE)}

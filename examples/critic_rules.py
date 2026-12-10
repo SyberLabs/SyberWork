@@ -153,7 +153,6 @@ SKIP_ALWAYS = {"skip"}                                 # decorators that keep a 
 SKIP_SOMETIMES = {"skipIf", "skipUnless", "skipif"}    # ... under a condition
 EXPECTED_TO_FAIL = {"expectedFailure", "xfail"}        # the test runs, and passing is what fails it
 SKIP_CALLS = {"pytest.skip", "pytest.xfail"}           # with ``.skipTest(...)`` on anything and ``raise SkipTest``
-SKIP_ALWAYS_CALLS = {"pytest.skip"}                    # of those, the one that skips; at a fixture's top it skips always
 SKIP_ATTRIBUTES = {"__unittest_skip__"}                # set on a class: none of its tests runs
 EXPECTING_FAILURE_ATTRIBUTES = {"__unittest_expecting_failure__"}  # set on a class: its tests run, and passing fails them
 SKIPPING_FIXTURES = {"setUp", "asyncSetUp", "setUpClass"}  # a skip raised here skips every test of the class
@@ -748,21 +747,26 @@ def _skip_calls(names: _Scan, node) -> int:
     return count
 
 
-def _skips_always(names: _Scan, function) -> bool:
-    """True when a fixture skips whatever happens: ``.skipTest(...)``, ``pytest.skip(...)`` or ``raise SkipTest`` as
-    a statement at the top of its body, before any ``return``. One under an ``if``, a ``try``, a ``with`` or a loop
-    is a skip under a condition and does not count here."""
+def _skips_always(names: _Scan, function, *, test: bool = False) -> bool:
+    """True when a fixture, or a test itself, stops the test whatever happens: ``.skipTest(...)``,
+    ``pytest.skip(...)``, ``pytest.xfail(...)`` or ``raise SkipTest`` as a statement at the top of its body, before
+    any ``return``. (``pytest.xfail(...)`` called this way ends the test where it stands, unlike the ``xfail``
+    marker, under which the test runs.) For a test itself (``test=True``) the stop must also come before any
+    statement that holds an assertion: a test that asserts and then skips has asserted something. One under an
+    ``if``, a ``try``, a ``with`` or a loop is a skip under a condition and does not count here."""
     for statement in function.body:
         if isinstance(statement, ast.Return):
             return False
         if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
             func = statement.value.func
-            if (isinstance(func, ast.Attribute) and func.attr == "skipTest") or names.name(func) in SKIP_ALWAYS_CALLS:
+            if (isinstance(func, ast.Attribute) and func.attr == "skipTest") or names.name(func) in SKIP_CALLS:
                 return True
         elif isinstance(statement, ast.Raise) and statement.exc is not None:
             raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
             if (names.name(raised) or "").rsplit(".", 1)[-1] == "SkipTest":
                 return True
+        if test and _assertions(names, statement):
+            return False
     return False
 
 
@@ -853,10 +857,10 @@ def tests_of(source: str) -> dict | None:
     (a skip, a conditional skip, an expected failure), skip calls in its body, in its class's
     ``setUp``/``setUpClass`` and in ``setUpModule``, and a class that sets ``__unittest_skip__`` or
     ``__unittest_expecting_failure__``. ``always`` says an unconditional skip is among them: the test never runs.
-    That is a ``skip`` decorator, a class that sets ``__unittest_skip__``, or a skip that ``_skips_always`` finds at
-    the top of the class's ``setUp``/``asyncSetUp``/``setUpClass`` or of ``setUpModule``; a skip under a condition
-    there is counted in ``skips`` only. A class that sets ``__unittest_expecting_failure__`` does not make it so: its
-    tests run. ``body`` is ``_body`` of the test."""
+    That is a ``skip`` decorator, a class that sets ``__unittest_skip__``, or a stop that ``_skips_always`` finds at
+    the top of the class's ``setUp``/``asyncSetUp``/``setUpClass``, of ``setUpModule``, or of the test itself before
+    any assertion; a stop under a condition there is counted in ``skips`` only. A class that sets
+    ``__unittest_expecting_failure__`` does not make it so: its tests run. ``body`` is ``_body`` of the test."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -879,7 +883,8 @@ def tests_of(source: str) -> dict | None:
                      always or "always" in marks or bool(skipped) or any(_skips_always(names, item) for item in fixture_functions))
             elif isinstance(node, functions) and node.name.startswith(TEST_PREFIX):
                 marks = [_marker(names, decorator) for decorator in node.decorator_list]
-                found[prefix + node.name] = {"line": node.lineno, "always": always or "always" in marks,
+                found[prefix + node.name] = {"line": node.lineno,
+                                             "always": always or "always" in marks or _skips_always(names, node, test=True),
                                              "skips": inherited + sum(1 for mark in marks if mark) + _skip_calls(names, node),
                                              "assertions": _test_assertions(names, node), "body": _body(node)}
 
