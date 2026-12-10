@@ -9,7 +9,9 @@ name: gates
 # Attest's gates are separate gates in the attest repo.
 #
 # push runs on main only: an unfiltered push trigger ran every gate twice for each
-# pull request commit (once for the push, once for the pull request).
+# pull request commit (once for the push, once for the pull request). So a push to
+# any branch other than main no longer runs G2 to G6 on its own; the pull_request run
+# still covers every gate for each commit pushed to a pull request's branch.
 
 on:
   pull_request:

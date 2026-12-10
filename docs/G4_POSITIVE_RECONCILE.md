@@ -28,7 +28,7 @@ Not required on `main`. Not covered: see Scope.
 ## Job
 
 Workflow `.github/workflows/gates.yml`, job **`G4 Positive reconcile`**,
-on push and pull request. It runs on ubuntu-latest with Python 3.12, using the standard
+on pull request and on push to main. It runs on ubuntu-latest with Python 3.12, using the standard
 library only. Run it locally with:
 
 ```
