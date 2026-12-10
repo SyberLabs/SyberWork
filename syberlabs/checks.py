@@ -108,14 +108,22 @@ _TAP_FAILURE = re.compile(r"not ok\b")                      # TAP and node:test:
 _PYTEST_FAILURE = re.compile(r"(?:FAILED|ERROR) [^\s(]")     # ``FAILED path::name``; not unittest's ``FAILED (``
 _UNITTEST_FAILURE = re.compile(r"(?:FAIL|ERROR): \S")         # ``FAIL: name (module.Class.name)``
 _UNITTEST_SEPARATOR = re.compile(r"={20,}")                  # unittest prints a line of '=' before each one
+# A colour sequence as a failure line holds it once ``escape_controls`` has run: ESC, written as ``\x1b``, then ``[``,
+# parameter bytes, intermediate bytes and a final byte (an ECMA-48 control sequence, CSI; SGR, which sets colours, is
+# the one ending in ``m``). Every byte after ESC is printable, so escaping leaves it as it was. ``_pytest_failure``
+# removes these before it matches ``_PYTEST_FAILURE``.
+_CSI_TEXT = re.compile(r"\\x1b\[[0-?]*[ -/]*[@-~]")
 # ``not ok ... # TODO`` and ``# SKIP`` are not failures in TAP. The directive is looked for in the kept part of a
 # line and in the part past FAILURE_LINE_BYTES, which is not kept (``_Directive``). The byte after the word must
 # have arrived and not be a word byte, so ``# TODO`` cut from ``x`` by a chunk boundary is not taken for a
-# directive; the end of the line is a boundary too (``_end_line`` feeds the newline).
-_TAP_DIRECTIVE_BYTES = re.compile(rb"#\s*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I)
-# The end of a piece that may be the start of a directive: ``#``, a whitespace run of any length, and a prefix of
-# ``todo`` or ``skip`` (possibly the whole word, still waiting for the byte after it).
-_DIRECTIVE_PARTIAL = re.compile(rb"#\s*(t(?:o(?:d(?:o)?)?)?|s(?:k(?:i(?:p)?)?)?)?\Z", re.I)
+# directive; the end of the line is a boundary too (``_end_line`` feeds the newline). As the TAP specification
+# says, ``\#`` in a description is a literal ``#`` and ``\\`` a literal backslash, so a directive's ``#`` is one
+# with an even number of backslashes (none, or pairs) right before it. Every search starts where no run of
+# backslashes is cut, so the look-behind sees the whole run (``_Directive`` carries an odd run's escape itself).
+_TAP_DIRECTIVE_BYTES = re.compile(rb"(?<!\\)(?:\\\\)*#\s*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I)
+# The end of a piece that may be the start of a directive: an unescaped ``#``, a whitespace run of any length, and a
+# prefix of ``todo`` or ``skip`` (possibly the whole word, still waiting for the byte after it).
+_DIRECTIVE_PARTIAL = re.compile(rb"(?<!\\)(?:\\\\)*#\s*(t(?:o(?:d(?:o)?)?)?|s(?:k(?:i(?:p)?)?)?)?\Z", re.I)
 _SPACES = re.compile(rb"\s*")
 _WORD_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 
@@ -127,13 +135,16 @@ class _Directive:
     (``word`` empty); ``matched`` bytes into ``todo`` or ``skip`` (``word`` that word), which with all four
     matched waits for the byte after it. A directive is ``found`` when that byte is not a word byte. Inside a
     piece the search is the compiled pattern; only a match cut by the piece's end is carried, as this state.
+    Idle, ``escaped`` says the piece ended in an odd run of backslashes, so the next piece's first byte is escaped:
+    a ``#`` there is a literal, and a backslash there completes a pair.
     """
 
     def __init__(self, before: bytes = b""):
         self.found = False
         self.word: bytes | None = None
         self.matched = 0
-        self._partial(before, 0)  # the kept part of the line: a directive it ends in the middle of
+        self.escaped = False
+        self._partial(before)  # the kept part of the line: a directive it ends in the middle of, or an open escape
 
     def feed(self, piece: bytes) -> None:
         if self.found or not piece:
@@ -141,16 +152,21 @@ class _Directive:
         start = self._resume(piece)
         if start is None:
             return
-        if _TAP_DIRECTIVE_BYTES.search(piece, start):
+        # Searched as a slice, so the look-behind of the patterns cannot see the byte before ``start``: that byte is
+        # never an unpaired backslash (an escaped byte, a letter, whitespace, or the carried state).
+        rest = piece[start:]
+        if _TAP_DIRECTIVE_BYTES.search(rest):
             self.found = True
         else:
-            self._partial(piece, start)
+            self._partial(rest)
 
-    def _partial(self, piece: bytes, start: int) -> None:
-        cut = _DIRECTIVE_PARTIAL.search(piece, start)
+    def _partial(self, piece: bytes) -> None:
+        cut = _DIRECTIVE_PARTIAL.search(piece)
         if cut is None:
             self.word = None
+            self.escaped = (len(piece) - len(piece.rstrip(b"\\"))) % 2 == 1
             return
+        self.escaped = False
         prefix = (cut.group(1) or b"").lower()
         self.word = b"" if not prefix else b"todo" if prefix[:1] == b"t" else b"skip"
         self.matched = len(prefix)
@@ -159,6 +175,9 @@ class _Directive:
         """Carry the state through the start of ``piece``. The index to search from when the state fell back to
         idle; None when the piece ended inside the state or a directive was found."""
         if self.word is None:
+            if self.escaped:  # the first byte is escaped by the backslash that ended the last piece
+                self.escaped = False
+                return 1
             return 0
         at = 0
         if self.word == b"":
@@ -240,11 +259,24 @@ class _Failures:
         line = self._line.decode(errors="replace").strip()
         self._line.clear()
         after, self._after_separator = self._after_separator, bool(_UNITTEST_SEPARATOR.fullmatch(line))
+        # The line as it would be written. A pytest line is judged on it, colour sequences removed, so a colourised
+        # ``FAILED`` counts, the line is shown with its escapes, and ``_writable_name`` asks the same of what it reads.
+        name = _cut_name(escape_controls(line))
         if ((_TAP_FAILURE.match(line) and not directive)
-                or _PYTEST_FAILURE.match(line) or (after and _UNITTEST_FAILURE.match(line))):
+                or _pytest_failure(name) or (after and _UNITTEST_FAILURE.match(line))):
             self.count += 1
             if len(self.names) < MAX_FAILURES:
-                self.names.append(_cut_name(escape_controls(line)))
+                self.names.append(name)
+
+
+def _pytest_failure(name: str) -> bool:
+    """Whether ``name``, a line as the collector writes it (escaped by ``escape_controls``, cut by ``_cut_name``), is
+    a pytest ``FAILED`` or ``ERROR`` line once its colour sequences (``_CSI_TEXT``) are removed. pytest with colour on
+    writes ``<ESC>[31mFAILED<ESC>[0m path::<ESC>[1mname<ESC>[0m``: a sequence before the word, and a reset between
+    the word and its space. The collector and the reader ask this of the same written line, so they agree on every
+    one, a cut line and a line whose text spells ``\\x1b[`` with no ESC included. A line whose sequences push the
+    word past the cut is not counted: the written line could not show it."""
+    return bool(_PYTEST_FAILURE.match(_CSI_TEXT.sub("", name)))
 
 
 def escape_controls(text: str) -> str:
@@ -280,7 +312,9 @@ def _with_failures(tail: str, names: list[str], count: int) -> str:
 # A TAP directive in a failure line as the record holds it. The collector looks for ``_TAP_DIRECTIVE_BYTES`` in the
 # raw line; once its control characters are written as ``\xNN``, the only whitespace left between ``#`` and the word
 # is space and tab, and an escape starts with ``\``, which is not a word byte, as the control character was not.
-_TAP_DIRECTIVE_TEXT = re.compile(r"#[ \t]*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I | re.A)
+# The ``#`` must be unescaped here too. Escaping adds no backslash right before a ``#`` (each escape ends in a hex
+# digit) and removes none, so the run of backslashes before a ``#`` is the same in the raw line and in the name.
+_TAP_DIRECTIVE_TEXT = re.compile(r"(?<!\\)(?:\\\\)*#[ \t]*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I | re.A)
 # Decoding with ``errors="replace"`` never yields a surrogate code point; a record's JSON can still hold one.
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 
@@ -289,8 +323,9 @@ def _writable_name(name: str) -> bool:
     """Whether the collector could have written ``name`` as a failure line of a preface.
 
     ``_Failures._end_line`` keeps a line only when it starts as one of the runner patterns say (``not ok`` at a word
-    boundary; ``FAILED`` or ``ERROR``, a space and neither whitespace nor ``(``; ``FAIL:`` or ``ERROR:``, a space and
-    no whitespace), and a TAP line only when it has no ``# TODO`` or ``# SKIP`` directive. It strips the line, so the
+    boundary; ``FAILED`` or ``ERROR``, a space and neither whitespace nor ``(``, judged on the written line with its
+    colour sequences removed, ``_pytest_failure``; ``FAIL:`` or ``ERROR:``, a space and no whitespace), and a TAP line
+    only when it has no ``# TODO`` or ``# SKIP`` directive with an unescaped ``#``. It strips the line, so the
     name neither starts nor ends with whitespace; ``escape_controls`` leaves no control character but tab; the decode
     leaves no surrogate; ``_cut_name`` leaves at most ``MAX_FAILURE_CHARS`` characters. A directive is looked for only
     where the character after its word is in the name and was not added by the cut: the collector may have kept the
@@ -302,7 +337,7 @@ def _writable_name(name: str) -> bool:
     if _TAP_FAILURE.match(name):
         cut = len(name) == MAX_FAILURE_CHARS and name.endswith("...")
         return not _TAP_DIRECTIVE_TEXT.search(name[:MAX_FAILURE_CHARS - 3] if cut else name)
-    return bool(_PYTEST_FAILURE.match(name) or _UNITTEST_FAILURE.match(name))
+    return bool(_pytest_failure(name) or _UNITTEST_FAILURE.match(name))
 
 
 def failure_names(tail: str) -> list[str]:

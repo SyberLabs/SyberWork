@@ -447,6 +447,89 @@ class FailureNames(unittest.TestCase):
                 expected = 0 if runner._TAP_DIRECTIVE_BYTES.search(line + b"\n") else 1
                 self.assertEqual(found.count, expected, (line, cuts))
 
+    def test_an_escaped_hash_in_a_tap_description_is_no_directive(self):
+        """Round 8, finding 1 of the outside review at ``82f05b2``: in TAP, ``\\#`` in a description is a literal
+        ``#`` and ``\\\\`` a literal backslash. So ``not ok 1 - renders \\# TODO literally`` is a failure, written by
+        the collector and read back by ``failure_names``; a ``#`` after an escaped backslash is still a directive,
+        and so is a real one after an escaped one. At ``82f05b2`` the escaped ``# TODO`` was taken for a directive."""
+        text = ("not ok 1 - renders \\# TODO literally\n"
+                "not ok 2 - an escaped backslash, then a directive \\\\# TODO\n"
+                "not ok 3 - an escaped backslash, then an escaped hash \\\\\\# SKIP\n"
+                "not ok 4 - renders \\# TODO, then a real one # TODO\n"
+                + self.FILLER + "# fail 2\n")
+        result, _ = self.run_output(text)
+        names = ["not ok 1 - renders \\# TODO literally", "not ok 3 - an escaped backslash, then an escaped hash \\\\\\# SKIP"]
+        self.assertEqual(result["output_tail"].split("--- output tail ---\n", 1)[0],
+                         "failures:\n" + "\n".join(names) + "\n")
+        self.assertEqual(runner.failure_names(result["output_tail"]), names)
+
+    def test_an_escaped_hash_across_the_read_boundary_and_the_kept_boundary(self):
+        """The backslash ends one 65,536-byte read of ``run_check`` and the ``#`` starts the next: still escaped, so
+        the line is a failure; after an escaped backslash, the same ``# TODO`` is a directive. Then the same at the
+        1,024 kept bytes and between feeds, with a backslash pair split across two feeds."""
+        preface = self.straddle_read(b"\\", b"# TODO literally")
+        self.assertTrue(preface.startswith("failures:\nnot ok 5 - ddd"), preface[:80])
+        self.assertTrue(preface.endswith("\nnot ok 6 - real failure\n"), preface[-80:])
+        self.assertEqual(self.straddle_read(b"\\\\", b"# TODO later"), "failures:\nnot ok 6 - real failure\n")
+        keep = runner.FAILURE_LINE_BYTES
+        cases = {
+            # the kept part ends with the backslash, the not-kept part starts with ``#``: escaped
+            b"not ok 1 - " + b"k" * (keep - 11 - 1) + b"\\" + b"# TODO\n": True,
+            # the kept part ends with an escaped backslash: a directive
+            b"not ok 2 - " + b"k" * (keep - 11 - 2) + b"\\\\" + b"# TODO\n": False,
+            # past the kept part, the backslash ends one feed and ``#`` starts the next: escaped
+            b"not ok 3 - " + b"k" * (keep + 100) + b" \\" + b"|" + b"# SKIP\n": True,
+            # past the kept part, a pair, then ``#`` in the next feed: a directive
+            b"not ok 4 - " + b"k" * (keep + 100) + b" \\\\" + b"|" + b"# SKIP\n": False,
+            # a pair split across two feeds, then ``#``: a directive
+            b"not ok 5 - " + b"k" * (keep + 100) + b" \\" + b"|" + b"\\" + b"|" + b"# SKIP\n": False,
+            # three backslashes split across two feeds, then ``#``: escaped
+            b"not ok 6 - " + b"k" * (keep + 100) + b" \\" + b"|" + b"\\\\" + b"|" + b"# SKIP\n": True,
+        }
+        for line, counted in cases.items():
+            found = runner._Failures()
+            for piece in line.split(b"|"):
+                found.feed(piece)
+            found.close()
+            self.assertEqual(found.count, int(counted), line[:12] + b"..." + line[-16:])
+
+    def test_the_streaming_directive_search_agrees_with_the_whole_line_pattern_with_backslashes(self):
+        """As the test above, with backslashes and escaped hashes among the tokens: a line counts as a failure exactly
+        when the whole-line pattern finds no unescaped directive (seeded, so it is repeatable)."""
+        rng = random.Random(82)
+        tokens = [b"#", b" ", b"\\", b"\\\\", b"\\#", b"todo", b"SKIP", b"To", b"do", b"x", b" " * 40]
+        with patch.object(runner, "FAILURE_LINE_BYTES", 16):
+            for _ in range(3000):
+                line = b"not ok 1 - " + b"".join(rng.choice(tokens) for _ in range(rng.randint(0, 14)))
+                cuts = sorted(rng.sample(range(1, len(line)), min(rng.randint(0, 4), len(line) - 1)))
+                found = runner._Failures()
+                for start, end in zip([0, *cuts], [*cuts, len(line)]):
+                    found.feed(line[start:end])
+                found.feed(b"\n")
+                expected = 0 if runner._TAP_DIRECTIVE_BYTES.search(line + b"\n") else 1
+                self.assertEqual(found.count, expected, (line, cuts))
+
+    def test_colourised_pytest_failed_and_error_lines_are_named(self):
+        """Round 8, finding 2 of the outside review at ``82f05b2``: pytest with colour on marks up its short summary
+        as ``<ESC>[31mFAILED<ESC>[0m path::<ESC>[1mname<ESC>[0m``, a sequence before the word and a reset between the
+        word and its space. Those lines are named, shown with their escapes, and read back. The fixture follows
+        pytest's markup; it is not captured from a pytest run. At ``82f05b2`` neither line was named."""
+        text = ("\x1b[36m\x1b[1m=========================== short test summary info ============================\x1b[0m\n"
+                "\x1b[31mFAILED\x1b[0m tests/test_money.py::\x1b[1mtest_rounds_half_even\x1b[0m - assert 3 == 2\n"
+                "\x1b[31m\x1b[1mERROR\x1b[0m tests/test_db.py::\x1b[1mtest_connects\x1b[0m - RuntimeError: no database\n"
+                "\x1b[31mFAILED\x1b[0m (failures=1)\n"
+                + "\x1b[0m" * 30 + "FAILED tests/test_late.py::test_word_past_the_cut\n"
+                + "".join(f"tests/test_case_{n}.py::test_ok \x1b[32mPASSED\x1b[0m\n" for n in range(300))
+                + "\x1b[31m==================== 1 failed, 299 passed, 1 error in 2.31s ====================\x1b[0m\n")
+        result, _ = self.run_output(text)
+        names = ["\\x1b[31mFAILED\\x1b[0m tests/test_money.py::\\x1b[1mtest_rounds_half_even\\x1b[0m - assert 3 == 2",
+                 "\\x1b[31m\\x1b[1mERROR\\x1b[0m tests/test_db.py::\\x1b[1mtest_connects\\x1b[0m - RuntimeError: no database"]
+        # unittest's ``FAILED (`` is not pytest's, coloured or not; a line whose thirty resets (210 characters once
+        # escaped) push ``FAILED`` past the 200-character cut is not named, since the written line could not show it
+        self.assertEqual(result["output_tail"].split("--- output tail ---\n", 1)[0],
+                         "failures:\n" + "\n".join(names) + "\n")
+        self.assertEqual(runner.failure_names(result["output_tail"]), names)
+
     def test_todo_followed_by_a_word_byte_across_the_read_boundary_is_not_a_directive(self):
         """``# TODO`` ends the first read and ``x`` starts the next: ``# TODOx`` is no directive, so it is a failure."""
         preface = self.straddle_read(b"# TODO", b"x is not a directive")
@@ -613,6 +696,40 @@ class Console(Fixture):
     def writes(data: bytes) -> dict:
         """A check that writes ``data`` exactly (no newline translation) and fails."""
         return {"argv": [PY, "-c", f"import sys; sys.stdout.buffer.write({data!r}); sys.exit(1)"]}
+
+    def test_colourised_pytest_failure_lines_end_both_views(self):
+        """Round 8, finding 2 of the outside review at ``82f05b2``, through both views of one thread: ``syberlabs
+        check`` ends with the colourised pytest ``FAILED`` and ``ERROR`` lines, and so does ``syberlabs propose``'s
+        final block, each shown with its colour sequences written as ``\\x1b``. The fixture follows pytest's markup;
+        it is not captured from a pytest run. At ``82f05b2`` neither view named either line."""
+        coloured = (b"\x1b[31mFAILED\x1b[0m t.py::\x1b[1mtest_a\x1b[0m - assert 0\n"
+                    b"\x1b[31m\x1b[1mERROR\x1b[0m t.py::\x1b[1mtest_b\x1b[0m - OSError\n"
+                    b"\x1b[31m==== 1 failed, 1 error in 0.01s ====\x1b[0m\n")
+        names = ["\\x1b[31mFAILED\\x1b[0m t.py::\\x1b[1mtest_a\\x1b[0m - assert 0",
+                 "\\x1b[31m\\x1b[1mERROR\\x1b[0m t.py::\\x1b[1mtest_b\\x1b[0m - OSError"]
+        self.commit()
+        kit = self.kit(self.contract({"tests": self.writes(coloured)}))
+        thread = kit.start("Touch the README", contract="repo-change.v1")
+        thread.propose(changes={"README.md": "# fixture\n\nedit\n"})
+        kit.close()
+
+        def run(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cli(["--home", str(self.root / ".syberlabs"), "--repo", str(self.root),
+                            "--actor", "dev@example.test", "--thread", thread.id, *args])
+            return code, out.getvalue()
+
+        code, shown = run("check", "c1")
+        self.assertEqual(code, 1, shown)
+        self.assertEqual(shown.rsplit("--- failures (runner-reported) ---\n", 1)[1],
+                         "".join(f"tests: {name}\n" for name in names))
+        (self.root / "README.md").write_text("# fixture\n\nanother edit\n")
+        code, shown = run("propose", "--from-worktree")
+        self.assertEqual(code, 0, shown)
+        self.assertEqual(shown[shown.index(cli_module.PROPOSE_FAILURES_HEADING):],
+                         cli_module.PROPOSE_FAILURES_HEADING + "\nc1: tests\n"
+                         + "".join(f"  tests: {name}\n" for name in names))
 
     def test_propose_does_not_replay_a_raw_preface_shaped_tail(self):
         """Through ``syberlabs propose``: one failed candidate. Three of its checks printed no line the collector
@@ -808,6 +925,30 @@ class FailureNamesReader(unittest.TestCase):
                          preface(*[width] * 4, named(19), "... and 1 more"))
         self.assertEqual(runner._with_failures("the real tail\n", [*[width] * 4, named(18), width], 6),
                          preface(*[width] * 4, named(18), width))
+
+    def test_escaped_hashes_and_colour_sequences_in_lines_the_reader_reads(self):
+        """Round 8, both findings, on the reader's side: ``_writable_name`` takes ``\\#`` for a literal, as the
+        collector now does, and judges a pytest line with its colour sequences removed, as the collector now does."""
+        def preface(line):
+            return "failures:\n" + line + "\n--- output tail ---\nthe real tail\n"
+
+        accepted = [
+            "not ok 1 - renders \\# TODO literally",
+            "not ok 1 - three backslashes \\\\\\# skip x",
+            "\\x1b[31mFAILED\\x1b[0m tests/test_x.py::\\x1b[1mtest_y\\x1b[0m - assert 0",
+            "\\x1b[31m\\x1b[1mERROR\\x1b[0m t.py",
+        ]
+        for line in accepted:
+            self.assertEqual(runner.failure_names(preface(line)), [line], repr(line))
+        refused = {
+            "not ok 1 - an escaped backslash \\\\# TODO": "a ``#`` after an escaped backslash is a directive",
+            "not ok 1 - \\# TODO then # TODO": "a real directive after an escaped one",
+            "\\x1b[31mFAILED\\x1b[0m (failures=1)": "unittest's summary line, coloured",
+            "\\x1b[31mFAILED\\x1b[0m  t.py::x": "two spaces once the colours are removed",
+            "\\x1b[31mFAILED": "no name after the word",
+        }
+        for line, why in refused.items():
+            self.assertEqual(runner.failure_names(preface(line)), [], why)
 
     def test_whatever_the_collector_writes_is_read_back_line_for_line(self):
         """The other half of round 7's finding 1: every preface the collector and the writer produce is read, line for
