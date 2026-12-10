@@ -153,6 +153,7 @@ SKIP_ALWAYS = {"skip"}                                 # decorators that keep a 
 SKIP_SOMETIMES = {"skipIf", "skipUnless", "skipif"}    # ... under a condition
 EXPECTED_TO_FAIL = {"expectedFailure", "xfail"}        # the test runs, and passing is what fails it
 SKIP_CALLS = {"pytest.skip", "pytest.xfail"}           # with ``.skipTest(...)`` on anything and ``raise SkipTest``
+SKIP_ALWAYS_CALLS = {"pytest.skip"}                    # of those, the one that skips; at a fixture's top it skips always
 SKIP_ATTRIBUTES = {"__unittest_skip__"}                # set on a class: none of its tests runs
 EXPECTING_FAILURE_ATTRIBUTES = {"__unittest_expecting_failure__"}  # set on a class: its tests run, and passing fails them
 SKIPPING_FIXTURES = {"setUp", "asyncSetUp", "setUpClass"}  # a skip raised here skips every test of the class
@@ -651,10 +652,12 @@ def _in_repository(request: dict) -> bool:
 
 def _added_lines(request: dict) -> dict:
     """``{path: {line number: text}}`` for every line the candidate adds, to any file: from Git when the candidate
-    commit is in the repository the critic runs in (``git diff -U0 <base> <commit>``), else from the request's diff."""
+    commit is in the repository the critic runs in (``git diff -M -U0 <base> <commit>``), else from the request's diff.
+    Renames are detected (``-M``), so a renamed file is compared with its old version: a pure rename adds no line,
+    and a renamed file adds only the lines its old version did not have."""
     commit, base = (request.get("candidate") or {}).get("commit"), request.get("base")
     if base and _in_repository(request):
-        diff = _git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0", base, commit])
+        diff = _git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U0", base, commit])
         if diff is not None:
             return {path: lines for path, (_, lines) in _hunks(diff).items()}
     return {path: lines for path, (_, lines) in _hunks(request.get("diff") or "").items()}
@@ -745,6 +748,24 @@ def _skip_calls(names: _Scan, node) -> int:
     return count
 
 
+def _skips_always(names: _Scan, function) -> bool:
+    """True when a fixture skips whatever happens: ``.skipTest(...)``, ``pytest.skip(...)`` or ``raise SkipTest`` as
+    a statement at the top of its body, before any ``return``. One under an ``if``, a ``try``, a ``with`` or a loop
+    is a skip under a condition and does not count here."""
+    for statement in function.body:
+        if isinstance(statement, ast.Return):
+            return False
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            func = statement.value.func
+            if (isinstance(func, ast.Attribute) and func.attr == "skipTest") or names.name(func) in SKIP_ALWAYS_CALLS:
+                return True
+        elif isinstance(statement, ast.Raise) and statement.exc is not None:
+            raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
+            if (names.name(raised) or "").rsplit(".", 1)[-1] == "SkipTest":
+                return True
+    return False
+
+
 def _is_assertion(names: _Scan, node) -> bool:
     """A statement or call that can fail a test: ``assert``, ``.assert...(...)``, ``self.fail(...)``, a function
     named ``assert...``, ``pytest.raises`` and its kin."""
@@ -832,8 +853,10 @@ def tests_of(source: str) -> dict | None:
     (a skip, a conditional skip, an expected failure), skip calls in its body, in its class's
     ``setUp``/``setUpClass`` and in ``setUpModule``, and a class that sets ``__unittest_skip__`` or
     ``__unittest_expecting_failure__``. ``always`` says an unconditional skip is among them: the test never runs.
-    A class that sets ``__unittest_expecting_failure__`` does not make it so: its tests run. ``body`` is
-    ``_body`` of the test."""
+    That is a ``skip`` decorator, a class that sets ``__unittest_skip__``, or a skip that ``_skips_always`` finds at
+    the top of the class's ``setUp``/``asyncSetUp``/``setUpClass`` or of ``setUpModule``; a skip under a condition
+    there is counted in ``skips`` only. A class that sets ``__unittest_expecting_failure__`` does not make it so: its
+    tests run. ``body`` is ``_body`` of the test."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -847,21 +870,22 @@ def tests_of(source: str) -> dict | None:
         for node in body:
             if isinstance(node, ast.ClassDef):
                 marks = [_marker(names, decorator) for decorator in node.decorator_list]
-                fixtures = sum(_skip_calls(names, item) for item in node.body
-                               if isinstance(item, functions) and item.name in SKIPPING_FIXTURES)
+                fixture_functions = [item for item in node.body if isinstance(item, functions) and item.name in SKIPPING_FIXTURES]
+                fixtures = sum(_skip_calls(names, item) for item in fixture_functions)
                 skipped = _class_flags(node, SKIP_ATTRIBUTES)
                 expecting = _class_flags(node, EXPECTING_FAILURE_ATTRIBUTES)
                 walk(node.body, f"{prefix}{node.name}.",
                      inherited + sum(1 for mark in marks if mark) + fixtures + skipped + expecting,
-                     always or "always" in marks or bool(skipped))
+                     always or "always" in marks or bool(skipped) or any(_skips_always(names, item) for item in fixture_functions))
             elif isinstance(node, functions) and node.name.startswith(TEST_PREFIX):
                 marks = [_marker(names, decorator) for decorator in node.decorator_list]
                 found[prefix + node.name] = {"line": node.lineno, "always": always or "always" in marks,
                                              "skips": inherited + sum(1 for mark in marks if mark) + _skip_calls(names, node),
                                              "assertions": _test_assertions(names, node), "body": _body(node)}
 
-    module_fixture = sum(_skip_calls(names, node) for node in tree.body if isinstance(node, functions) and node.name == "setUpModule")
-    walk(tree.body, "", module_fixture, False)
+    module_fixtures = [node for node in tree.body if isinstance(node, functions) and node.name == "setUpModule"]
+    walk(tree.body, "", sum(_skip_calls(names, node) for node in module_fixtures),
+         any(_skips_always(names, node) for node in module_fixtures))
     return found
 
 
@@ -903,9 +927,10 @@ def weakened_findings(before: dict, after: dict, severity: str = "medium") -> li
     are ``{path: tests_of(...)}`` for the changed test files on the base and in the candidate.
 
     A test is the same test when its file and qualified name are. One that kept its method name under another
-    class or in another changed file moved, and one whose name and body in the same file are both ``RENAMED``
-    alike was renamed; both are compared with what they became. A new name that is alike but holds another body
-    is a new test, and the old one was removed. A test that was skipped only under a condition and is now
+    class or in another changed file, with a body ``RENAMED`` alike, moved, and one whose name and body in the same
+    file are both ``RENAMED`` alike was renamed; both are compared with what they became. A new test with the same
+    method name or an alike name but another body is a new test, and the old one was removed: a generic name such
+    as ``test_empty`` in two classes is two tests. A test that was skipped only under a condition and is now
     skipped always gained a skip, even when the number of markers is the same. One finding per file and rule."""
     missing, new, pairs = [], [], []
     for path in sorted(set(before) | set(after)):
@@ -919,8 +944,10 @@ def weakened_findings(before: dict, after: dict, severity: str = "medium") -> li
     for entry in list(missing):
         path, name = entry
         method = name.rsplit(".", 1)[-1]
+        # moved: the same method name under another class or in another file, and a body alike enough
         moved = next((item for item in sorted(new, key=lambda item: (item[0] != path, item))
-                      if item[1].rsplit(".", 1)[-1] == method), None)
+                      if item[1].rsplit(".", 1)[-1] == method
+                      and _alike_bodies(before[path][name], after[item[0]][item[1]])), None)
         if moved is None:  # renamed in place: the most alike new name in the same file whose name and body are alike enough
             alike = [(difflib.SequenceMatcher(None, method, item[1].rsplit(".", 1)[-1]).ratio(), item)
                      for item in new if item[0] == path]

@@ -787,6 +787,42 @@ class SecretAdded(unittest.TestCase):
         [finding] = critic_rules.review(request)["findings"]
         self.assertEqual((finding["file"], finding["line"], finding["severity"]), ("docs/b.md", 2, "high"))
 
+    def test_a_renamed_file_adds_only_the_lines_its_old_version_lacked(self):
+        """In a repository a renamed file is compared with its old version: a pure rename adds no line, so a value
+        already on the base is not read again, and a line added on the way is the only one read. Both values are
+        written from parts, so no line of this file holds the shape."""
+        fresh = "gho_" + "Q1w2E3r4T5y6U7i8O9p0"  # twenty characters in both cases: it looks generated
+        body = "".join(f"line {n}: plain text that stays as it was\n" for n in range(1, 7)) + f"KEY = '{TOKEN}'\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"]
+
+            def commit(message):
+                subprocess.run([*git, "add", "-A"], cwd=root, check=True)
+                subprocess.run([*git, "commit", "-qm", message], cwd=root, check=True)
+                return subprocess.run([*git, "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+            def review(base, head):
+                changed = ["fixtures/keys.txt", "fixtures/moved.txt"]
+                request = critic.request({"id": "c1", "commit": head, "base": base, "provider": {}, "changed_paths": changed}, [], "", None)
+                return subprocess.run([PY, str(RULES)], cwd=root, input=json.dumps(request), capture_output=True, text=True, check=True).stdout
+
+            (root / "fixtures").mkdir()
+            (root / "fixtures" / "keys.txt").write_text(body, encoding="utf-8")
+            subprocess.run([*git, "init", "-q"], cwd=root, check=True)
+            base = commit("base")
+            (root / "fixtures" / "keys.txt").rename(root / "fixtures" / "moved.txt")
+            pure = commit("a pure rename")
+            (root / "fixtures" / "moved.txt").write_text(body + f"NEW = '{fresh}'\n", encoding="utf-8")
+            grown = commit("the renamed file gains a line")
+            renamed, added = review(base, pure), review(base, grown)
+        self.assertEqual(json.loads(renamed)["findings"], [], "a pure rename adds no line")
+        self.assertEqual([(f["severity"], f["file"], f["line"], f["claim"].split(":")[0]) for f in json.loads(added)["findings"]],
+                         [("high", "fixtures/moved.txt", 8, "secret added (gho_)")], "only the line the rename added")
+        for out in (renamed, added):
+            self.assertNotIn(TOKEN, out)
+            self.assertNotIn(fresh, out)
+
     def test_more_than_the_limit_is_counted_in_the_summary(self):
         lines = "".join(f"K{n} = '{TOKEN}'\n" for n in range(critic_rules.MAX_EXPOSURE_FINDINGS + 3))
         document = critic_rules.review(_added_files({"src/keys.txt": lines}))
@@ -939,19 +975,87 @@ class WeakenedTests(unittest.TestCase):
         self.assertEqual(self.rules(self.compare(base, flagged)), [("test_skipped", 7)],
                          "an existing test that had to pass and now has to fail")
 
+    def test_a_new_test_whose_fixture_always_skips_never_runs(self):
+        """A skip as a plain statement of ``setUp``, ``asyncSetUp``, ``setUpClass`` or ``setUpModule`` keeps the new
+        test from ever running, as a new ``@skip`` does, so the option refuses it. A skip there under a condition
+        leaves a test that runs where the condition holds, and is not reported for a new test."""
+        head = "import unittest\n\n\nclass T(unittest.TestCase):\n"
+        test = "\n    def test_a(self):\n        self.assertTrue(run())\n"
+        always = {
+            "setUp": head + "    def setUp(self):\n        self.skipTest('later')\n" + test,
+            "asyncSetUp": head.replace("TestCase", "IsolatedAsyncioTestCase") + "    async def asyncSetUp(self):\n        self.skipTest('later')\n" + test,
+            "setUpClass": head + "    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('later')\n" + test,
+            "pytest.skip": "import pytest\n" + head + "    def setUp(self):\n        prepare()\n        pytest.skip('later')\n" + test,
+            "setUpModule": head + test + "\n\ndef setUpModule():\n    raise unittest.SkipTest('later')\n"}
+        sometimes = {
+            "if": head + "    def setUp(self):\n        if not HAS_DB:\n            self.skipTest('needs the database')\n" + test,
+            "try": head + "    def setUp(self):\n        try:\n            connect()\n        except OSError:\n            self.skipTest('no database')\n" + test,
+            "setUpModule if": head + test + "\n\ndef setUpModule():\n    if not READY:\n        raise unittest.SkipTest('not ready')\n"}
+
+        def weakened(source, block):
+            document = critic_rules.review(_added_files({"tests/test_fixture.py": source}), block_weakened=block)
+            check_schema(document, "finding.schema.json")
+            found = [f for f in document["findings"] if f["claim"].startswith("test weakened")]
+            return [(f["severity"], f["file"], f["claim"].split(":")[0]) for f in found], [f["claim"] for f in found]
+
+        for name, source in always.items():
+            with self.subTest(always=name):
+                self.assertIs(critic_rules.tests_of(source)["T.test_a"]["always"], True)
+                found, claims = weakened(source, True)
+                self.assertEqual(found, [("high", "tests/test_fixture.py", "test weakened (test_skipped)")])
+                self.assertIn("T.test_a (new)", claims[0])
+                self.assertEqual(weakened(source, False)[0], [("medium", "tests/test_fixture.py", "test weakened (test_skipped)")])
+        for name, source in sometimes.items():
+            with self.subTest(sometimes=name):
+                test_a = critic_rules.tests_of(source)["T.test_a"]
+                self.assertEqual((test_a["skips"], test_a["always"]), (1, False), "counted as a marker, and the test can run")
+                self.assertEqual(weakened(source, True)[0], [], "a new test that runs under a condition is a test")
+        conditional = sometimes["if"]
+        made_unconditional = conditional.replace("        if not HAS_DB:\n            self.skipTest", "        self.skipTest")
+        self.assertEqual(self.rules(self.compare(conditional, made_unconditional)), [("test_skipped", 8)],
+                         "an existing test whose fixture's skip loses its condition no longer runs anywhere")
+
     def test_a_test_that_moved_is_compared_where_it_went(self):
         old = {"tests/test_old.py": critic_rules.tests_of(WEAK_BASE)}
         renamed_class = {"tests/test_old.py": critic_rules.tests_of(WEAK_BASE.replace("class Orders", "class OrderTotals"))}
         self.assertEqual(critic_rules.weakened_findings(old, renamed_class), [], "the same tests under a renamed class")
         moved = {"tests/test_new.py": critic_rules.tests_of(WEAK_BASE)}
         self.assertEqual(critic_rules.weakened_findings(old, moved), [], "the same tests in another changed file")
-        gutted = {"tests/test_new.py": critic_rules.tests_of(WEAK_BASE.replace("        self.assertTrue(legacy())\n", "        legacy()\n"))}
+        # A move needs a body alike enough, so the test that loses an assertion here keeps the other one.
+        gutted = {"tests/test_new.py": critic_rules.tests_of(WEAK_BASE.replace("        self.assertEqual(total([]), 0)\n", ""))}
         [finding] = critic_rules.weakened_findings(old, gutted)
         self.assertEqual((finding["file"], finding["claim"].split(":")[0]), ("tests/test_new.py", "test weakened (assertions_removed)"))
-        self.assertIn("Orders.test_legacy (1 to 0)", finding["claim"])
+        self.assertIn("Orders.test_total (2 to 1)", finding["claim"])
         [finding] = critic_rules.weakened_findings(old, {})
         self.assertEqual((finding["file"], finding["line"]), ("tests/test_old.py", None))
         self.assertIn("removes 6 test(s)", finding["claim"])
+
+    def test_an_unrelated_test_of_the_same_name_is_not_a_move(self):
+        """A generic name in two places is two tests: a test removed from one class is not taken for a move to an
+        unrelated test of that name in another class or file, even with the same assertions and skips. A genuine
+        move is still recognised, also when such an unrelated test sorts before it."""
+        base = "import unittest\n\n\nclass Basket(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(Basket().total(), 0)\n"
+        gone = "import unittest\n\n\nclass Basket(unittest.TestCase):\n    pass\n"
+        unrelated = ("\n\nclass Import(unittest.TestCase):\n    def test_empty(self):\n"
+                     "        rows = load_rows('fixtures/none.csv', encoding='utf-8', strict=True)\n"
+                     "        names = [row['name'].strip().lower() for row in rows if row.get('name')]\n"
+                     "        self.assertEqual(sorted(set(names)), [])\n")
+        moved = "\n\nclass Totals(unittest.TestCase):\n" + base.split("(unittest.TestCase):\n", 1)[1]
+        old, now = critic_rules.tests_of(base)["Basket.test_empty"], critic_rules.tests_of(gone + unrelated)["Import.test_empty"]
+        self.assertEqual((old["assertions"], old["skips"], old["always"]), (now["assertions"], now["skips"], now["always"]),
+                         "only the body tells the two apart")
+        [finding] = self.compare(base, gone + unrelated)
+        self.assertEqual(self.rules([finding]), [("test_removed", None)], "another class of the same file")
+        self.assertIn("removes 1 test(s) that were on the base: Basket.test_empty", finding["claim"])
+        before = {self.PATH: critic_rules.tests_of(base)}
+        [finding] = critic_rules.weakened_findings(before, {self.PATH: critic_rules.tests_of(gone),
+                                                            "tests/test_import.py": critic_rules.tests_of("import unittest" + unrelated)})
+        self.assertEqual((finding["file"], self.rules([finding])), (self.PATH, [("test_removed", None)]), "another file")
+        self.assertEqual(self.compare(base, gone + moved), [], "the same test under another class moved")
+        self.assertEqual(self.compare(base, gone + unrelated + moved), [], "the move is found past an unrelated test of its name")
+        self.assertEqual(critic_rules.weakened_findings(before, {self.PATH: critic_rules.tests_of(gone),
+                                                                 "tests/test_totals.py": critic_rules.tests_of("import unittest" + moved)}),
+                         [], "the same test in another file moved")
 
     def test_a_test_renamed_in_place_is_compared_with_what_it_became(self):
         base = ("class Study:\n    def test_seven_scenarios_keep_the_write_boundary(self):\n        assert run(7)\n        assert boundary()\n\n"
