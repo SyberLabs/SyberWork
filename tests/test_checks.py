@@ -451,15 +451,49 @@ class FailureNames(unittest.TestCase):
         self.assertTrue(preface.startswith("failures:\nnot ok 5 - ddd"), preface[:80])
         self.assertTrue(preface.endswith("\nnot ok 6 - real failure\n"), preface[-80:])
 
-    def test_twenty_full_length_names_and_the_tail_still_fit(self):
+    def test_full_length_names_fill_the_list_and_the_rest_are_counted(self):
         text = "".join(f"not ok {n} - " + "w" * 400 + "\n" for n in range(25)) + self.FILLER + "# fail 25\n"
         result, whole = self.run_output(text)
         tail = result["output_tail"]
         head, rest = tail.split("--- output tail ---\n", 1)
-        self.assertEqual(head.count("\n"), 1 + runner.MAX_FAILURES + 1, "header, twenty names, the count line")
-        self.assertIn("\n... and 5 more\n", head)
+        self.assertEqual(head.count("\n"), 1 + 5 + 1, "header, the five names that fit in 1,024 characters, the count line")
+        self.assertIn("\n... and 20 more\n", head)
         self.assertEqual(len(tail), MAX_TAIL_CHARS)
-        self.assertTrue(whole.endswith(rest) and rest.endswith("# fail 25\n") and len(rest) > 0)
+        self.assertGreater(len(rest), MAX_TAIL_CHARS - runner.MAX_FAILURE_LIST_CHARS - 64)
+        self.assertTrue(whole.endswith(rest) and rest.endswith("# fail 25\n"))
+
+    def test_twenty_maximum_width_names_leave_the_real_end_of_the_output(self):
+        """Twenty failure lines of the full 200 characters used to take 4,050 of the 4,096 characters and leave 46
+        of the real tail, so the error printed near the end of the output was lost. The list is now capped at
+        ``MAX_FAILURE_LIST_CHARS``; the lines past the cap are counted, and the end of the output survives."""
+        text = ("".join(f"not ok {n} - " + "w" * 400 + "\n" for n in range(1, 21)) + self.FILLER
+                + "  ---\n  error: |-\n    Error: boom\n  ...\n# tests 20\n# pass 0\n# fail 20\n# duration_ms 41.5\n")
+        result, whole = self.run_output(text)
+        tail = result["output_tail"]
+        head, rest = tail.split("--- output tail ---\n", 1)
+        names = runner.failure_names(tail)
+        self.assertEqual(names[-1], "... and 15 more")
+        listed = names[:-1]
+        self.assertEqual(len(listed), 5)
+        self.assertTrue(all(len(name) == runner.MAX_FAILURE_CHARS for name in listed))
+        self.assertLessEqual(sum(len(name) + 1 for name in listed), runner.MAX_FAILURE_LIST_CHARS)
+        self.assertIn("    Error: boom\n", rest)
+        self.assertTrue(whole.endswith(rest) and rest.endswith("# duration_ms 41.5\n"))
+        self.assertEqual(len(tail), MAX_TAIL_CHARS)
+
+    def test_control_characters_in_a_failure_line_are_written_as_escapes(self):
+        """A failure line that carries an ESC sequence or a carriage return is recorded with every control character
+        but tab written as ``\\xNN``, before it is cut, so the record and the views cannot replay it on a terminal."""
+        text = ("not ok 1 - \x1b[31mred\x1b[0m name\rcovered\tafter a tab\n"
+                "not ok 2 - " + "\x07" * 100 + "\nok 3 - fine\n# fail 2\n")
+        result, _ = self.run_output(text)
+        tail = result["output_tail"]
+        names = runner.failure_names(tail)
+        self.assertEqual(names[0], "not ok 1 - \\x1b[31mred\\x1b[0m name\\x0dcovered\tafter a tab")
+        self.assertTrue(names[1].startswith("not ok 2 - \\x07\\x07") and names[1].endswith("..."), names[1])
+        self.assertEqual(len(names[1]), runner.MAX_FAILURE_CHARS, "escaped first, then cut")
+        head = tail.split("--- output tail ---\n", 1)[0]
+        self.assertFalse([c for c in head if ord(c) < 32 and c not in "\t\n"], repr(head))
 
     def test_the_4096_boundary(self):
         """A failing output of exactly 4,096 characters: preface plus the end of it, exactly 4,096 in all."""
@@ -470,12 +504,13 @@ class FailureNames(unittest.TestCase):
         preface = "failures:\nnot ok 1 - boundary\n--- output tail ---\n"
         self.assertEqual(result["output_tail"], preface + text[len(preface):])
         self.assertEqual(len(result["output_tail"]), MAX_TAIL_CHARS)
-        # a preface of exactly 4,096 characters leaves no room, and none of the tail is appended
-        name = "x" * (MAX_TAIL_CHARS - len("failures:\n\n--- output tail ---\n"))
-        exact = runner._with_failures("the tail", [name], 1)
-        self.assertEqual(exact, "failures:\n" + name + "\n--- output tail ---\n")
-        self.assertEqual(len(exact), MAX_TAIL_CHARS)
-        self.assertEqual(len(runner._with_failures("the tail", [name + "more"], 1)), MAX_TAIL_CHARS)
+        # the listed lines, each with its newline, take at most MAX_FAILURE_LIST_CHARS: a line that fits exactly is
+        # kept, and a longer one is left out and counted, so the preface stays far below the 4,096
+        fits = "x" * (runner.MAX_FAILURE_LIST_CHARS - 1)
+        self.assertEqual(runner._with_failures("the tail", [fits], 1),
+                         "failures:\n" + fits + "\n--- output tail ---\nthe tail")
+        self.assertEqual(runner._with_failures("the tail", [fits + "y"], 1),
+                         "failures:\n... and 1 more\n--- output tail ---\nthe tail")
         self.assertEqual(runner._with_failures("the tail", [], 0), "the tail")
 
 
@@ -489,7 +524,7 @@ class FailureNamesInTheRecord(Fixture):
         tail = verdict.checks[0].output_tail
         self.assertEqual(verdict.checks[0].state, "failed")
         self.assertTrue(tail.startswith("failures:\nnot ok 0 - vvv"), tail[:100])
-        self.assertIn("\n... and 10 more\n", tail)
+        self.assertIn("\n... and 25 more\n", tail, "five lines of 200 characters fill the 1,024-character list")
         self.assertTrue(tail.rstrip().endswith("# fail 30"), tail[-50:])  # text-mode stdout: CRLF on Windows
         self.assertLessEqual(len(tail), MAX_TAIL_CHARS)
 
@@ -537,13 +572,13 @@ class Console(Fixture):
         """A reader that keeps the end of the output (Syber keeps 800 characters) sees which tests failed."""
         code, shown = self.run_check_command(self.LONG_FAILING)
         self.assertEqual(code, 1)
-        tail_view = shown.split("--- tests output (tail) ---\n", 1)[1].split("--- failures ---", 1)[0]
+        tail_view = shown.split("--- tests output (tail) ---\n", 1)[1].split("--- failures (runner-reported) ---", 1)[0]
         self.assertNotIn("formats a leap day", tail_view, "the 1,500-character tail view alone does not show it")
-        block = shown.rsplit("--- failures ---\n", 1)[1]
+        block = shown.rsplit("--- failures (runner-reported) ---\n", 1)[1]
         self.assertEqual(block, "tests: not ok 1 - formats a leap day\n"
                                 "tests: not ok 2 - " + "q" * (runner.MAX_FAILURE_CHARS - 21) + "...\n")
         self.assertIn("tests: not ok 1 - formats a leap day", shown[-800:])
-        self.assertLess(shown.index("--- tests output (tail) ---"), shown.index("--- failures ---"))
+        self.assertLess(shown.index("--- tests output (tail) ---"), shown.index("--- failures (runner-reported) ---"))
 
     def test_one_summary_after_every_tail_block_survives_a_later_noisy_check(self):
         """Two failing checks: ``a_tests`` names its failures, ``b_lint`` (sorted after it) prints a long tail and no
@@ -552,25 +587,25 @@ class Console(Fixture):
         code, shown = self.run_check_command(None, checks={"a_tests": {"argv": [PY, "-c", self.LONG_FAILING]},
                                                            "b_lint": {"argv": [PY, "-c", noisy]}})
         self.assertEqual(code, 1)
-        self.assertEqual(shown.count("--- failures ---"), 1)
-        self.assertLess(shown.index("--- b_lint output (tail) ---"), shown.index("--- failures ---"))
-        self.assertEqual(shown.rsplit("--- failures ---\n", 1)[1].splitlines()[0], "a_tests: not ok 1 - formats a leap day")
+        self.assertEqual(shown.count("--- failures (runner-reported) ---"), 1)
+        self.assertLess(shown.index("--- b_lint output (tail) ---"), shown.index("--- failures (runner-reported) ---"))
+        self.assertEqual(shown.rsplit("--- failures (runner-reported) ---\n", 1)[1].splitlines()[0], "a_tests: not ok 1 - formats a leap day")
         self.assertIn("a_tests: not ok 1 - formats a leap day", shown[-800:])
-        self.assertNotIn("b_lint:", shown.rsplit("--- failures ---\n", 1)[1], "a check with no failure line lists none")
+        self.assertNotIn("b_lint:", shown.rsplit("--- failures (runner-reported) ---\n", 1)[1], "a check with no failure line lists none")
 
     def test_the_json_view_is_unchanged_and_a_tail_without_failures_prints_no_block(self):
         code, shown = self.run_check_command(self.LONG_FAILING, "--json")
         verdict = json.loads(shown)
         self.assertEqual(set(verdict), {"candidate", "acceptable", "status", "reason", "rule", "checks", "untested",
                                         "base_current", "hint"})
-        self.assertNotIn("--- failures ---", shown)
+        self.assertNotIn("--- failures (runner-reported) ---", shown)
         self.assertTrue(verdict["checks"][0]["output_tail"].startswith("failures:\nnot ok 1 - formats a leap day\n"))
 
     def test_a_failed_check_with_no_failure_line_prints_no_failures_block(self):
         code, shown = self.run_check_command("import sys; print('npm ERR! missing script: test'); sys.exit(1)")
         self.assertEqual(code, 1)
         self.assertIn("npm ERR! missing script: test", shown)
-        self.assertNotIn("failures ---", shown)
+        self.assertNotIn("--- failures", shown)
 
 
 class FailureNamesReader(unittest.TestCase):
@@ -594,12 +629,13 @@ class FailureNamesReader(unittest.TestCase):
                   {"name": "b_more", "state": "timed_out", "output_tail": self.tail_naming("beta", 20, count=30, width=150)},
                   {"name": "c_fine", "state": "passed", "output_tail": self.tail_naming("gamma", 3)}]
         block = cli_module.check_failures_block(checks)
-        self.assertEqual(block[0], "--- failures ---")
+        self.assertEqual(block[0], "--- failures (runner-reported) ---")
         listed = block[1:-1]
         self.assertEqual(len(listed), cli_module.CHECK_FAILURES)
         self.assertTrue(all(len(line) <= runner.MAX_FAILURE_CHARS for line in listed))
         self.assertEqual([line.split(":")[0] for line in listed], ["a_tests"] * 15 + ["b_more"] * 5)
-        self.assertEqual(block[-1], "... and 25 more", "15 of b_more's 20 kept lines and the 10 its record counted")
+        self.assertEqual(block[-1], "... and 25 more",
+                         "1 of the 6 lines b_more's record listed within 1,024 characters, and the 24 it counted")
         self.assertFalse([line for line in block if "gamma" in line], "a passing check lists nothing")
         self.assertEqual(cli_module.check_failures_block([{"name": "t", "state": "failed", "output_tail": "plain"}]), [])
 
@@ -614,7 +650,7 @@ class FailureNamesReader(unittest.TestCase):
                            + [{"name": "lint", "state": "timed_out", "output_tail": ""}])
                  for n in range(1, 13)]
         block = cli_module.failed_candidates_block(views)
-        self.assertEqual(block[0], "no candidate passed; failing checks and failure names, as recorded:")
+        self.assertEqual(block[0], "no candidate passed; failing checks and runner-reported failure names, as recorded:")
         self.assertEqual(block[1], "... 4 earlier failed candidates not listed")
         self.assertEqual(sum(1 for line in block if not line.startswith(" ") and line.startswith("c")),
                          cli_module.PROPOSE_CANDIDATES)
@@ -626,6 +662,18 @@ class FailureNamesReader(unittest.TestCase):
         self.assertIn("not ok 0 - cand12", "\n".join(block)[-800:])
         self.assertEqual(cli_module.failed_candidates_block(views + [self.view("c13", "passed", [])]), [])
         self.assertEqual(cli_module.failed_candidates_block([self.view("c1", "none", [])]), [])
+
+    def test_the_propose_block_lists_no_hidden_check(self):
+        """A SyberEval hidden check (``hidden.<name>``) is not named in the propose block, nor are its failure lines."""
+        views = [self.view("c1", "failed",
+                           [{"name": "hidden.secret", "state": "failed", "output_tail": self.tail_naming("secret", 2)},
+                            {"name": "tests", "state": "failed", "output_tail": self.tail_naming("open", 1)}]),
+                 self.view("c2", "failed",
+                           [{"name": "hidden.secret", "state": "failed", "output_tail": self.tail_naming("secret", 2)}])]
+        shown = "\n".join(cli_module.failed_candidates_block(views))
+        self.assertNotIn("secret", shown)
+        self.assertIn("\nc1: tests\n  tests: not ok 0 - open ", shown)
+        self.assertTrue(shown.endswith("\nc2: failed"), shown)
 
 
 if __name__ == "__main__":

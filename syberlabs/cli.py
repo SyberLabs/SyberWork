@@ -120,6 +120,12 @@ PROPOSE_FAILURES = 5
 PROPOSE_HEAD_CHARS = 150
 PROPOSE_LINE_CHARS = 120
 _MORE = re.compile(r"\.\.\. and (\d+) more")
+# The names are lines the failed check's own output printed (checks.py collects them from it), so both headings call
+# them runner-reported: they say what the runner printed, not what the host verified.
+CHECK_FAILURES_HEADING = "--- failures (runner-reported) ---"
+PROPOSE_FAILURES_HEADING = "no candidate passed; failing checks and runner-reported failure names, as recorded:"
+# SyberEval names every hidden check hidden.<name> (syberlabs.eval.tasks.HIDDEN_PREFIX); the propose block lists none.
+_HIDDEN_PREFIX = "hidden."
 
 
 def _cut(text: str, limit: int) -> str:
@@ -151,25 +157,27 @@ def check_failures_block(checks) -> list[str]:
         return []
     shown = named[:CHECK_FAILURES]
     more += len(named) - len(shown)
-    return (["--- failures ---"] + [_cut(f"{check}: {line}", MAX_FAILURE_CHARS) for check, line in shown]
+    return ([CHECK_FAILURES_HEADING] + [_cut(f"{check}: {line}", MAX_FAILURE_CHARS) for check, line in shown]
             + ([f"... and {more} more"] if more else []))
 
 
 def failed_candidates_block(views: list[dict]) -> list[str]:
     """The lines ``syberlabs propose`` prints last when no candidate of the thread passed: for each candidate whose
     recorded evaluation failed, its failing checks and up to ``PROPOSE_FAILURES`` failure lines read from the tails
-    the host recorded. Nothing is run. ``[]`` when a candidate passed or none failed."""
+    the host recorded. Nothing is run. ``[]`` when a candidate passed or none failed. A SyberEval hidden check
+    (``hidden.<name>``) is not listed, nor are its failure lines."""
     if any(view["evaluation"]["state"] == "passed" for view in views):
         return []
     failed = [view for view in views if view["evaluation"]["state"] == "failed"]
     if not failed:
         return []
-    lines = ["no candidate passed; failing checks and failure names, as recorded:"]
+    lines = [PROPOSE_FAILURES_HEADING]
     if len(failed) > PROPOSE_CANDIDATES:
         lines.append(f"... {len(failed) - PROPOSE_CANDIDATES} earlier failed candidates not listed")
         failed = failed[-PROPOSE_CANDIDATES:]
     for view in failed:
-        bad = [check for check in view["evaluation"]["checks"] if check["state"] != "passed"]
+        bad = [check for check in view["evaluation"]["checks"]
+               if check["state"] != "passed" and not str(check["name"]).startswith(_HIDDEN_PREFIX)]
         named = ", ".join(check["name"] if check["state"] == "failed" else f"{check['name']} ({check['state']})"
                           for check in bad)
         lines.append(_cut(f"{view['id']}: {named or 'failed'}", PROPOSE_HEAD_CHARS))

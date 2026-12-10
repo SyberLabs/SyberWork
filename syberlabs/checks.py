@@ -12,9 +12,10 @@ pass, the runner's own failure lines (TAP and ``node:test`` ``not ok``, pytest
 ``FAILED`` and ``ERROR``, unittest ``FAIL:`` and ``ERROR:``) are collected line
 by line while the output file is read for its digest, and the recorded tail
 starts with a ``failures:`` preface of at most 20 of them, each cut to 200
-characters, then as much of the real tail as still fits in the same 4,096
-characters. Nothing is added when no such line was printed, and a passing
-check's tail is the plain tail.
+characters (control characters other than tab written as ``\\xNN`` first) and
+at most 1,024 characters of them in all, then as much of the real tail as
+still fits in the same 4,096 characters. Nothing is added when no such line
+was printed, and a passing check's tail is the plain tail.
 
 A check named ``setup`` or ``install`` prepares the worktree (``npm ci``,
 ``cargo fetch``, a code generator): the fresh worktree has no ``node_modules``
@@ -88,6 +89,12 @@ EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()
 # characters, and a count of the ones left out. The preface and the tail after it stay within MAX_TAIL_CHARS.
 MAX_FAILURES = 20
 MAX_FAILURE_CHARS = 200
+# The listed lines, each with its newline, take at most this many characters of the preface; the lines past it are
+# left out and counted, so at least about 3,000 characters of the real tail always follow the preface.
+MAX_FAILURE_LIST_CHARS = 1024
+# Control characters other than tab, written as ``\xNN`` in a kept line before it is cut, so a failure line cannot
+# carry a terminal escape sequence or a carriage return into the record or the views.
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 # Bytes of one output line kept for matching; the rest of a longer line is skipped, so a line with no newline
 # costs this much memory however long it is.
 FAILURE_LINE_BYTES = 1024
@@ -231,17 +238,25 @@ class _Failures:
                 or _PYTEST_FAILURE.match(line) or (after and _UNITTEST_FAILURE.match(line))):
             self.count += 1
             if len(self.names) < MAX_FAILURES:
-                self.names.append(line if len(line) <= MAX_FAILURE_CHARS else line[:MAX_FAILURE_CHARS - 3] + "...")
+                name = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", line)
+                self.names.append(name if len(name) <= MAX_FAILURE_CHARS else name[:MAX_FAILURE_CHARS - 3] + "...")
 
 
 def _with_failures(tail: str, names: list[str], count: int) -> str:
-    """``tail`` with a ``failures:`` preface naming ``names`` (and how many of ``count`` are left out), the
-    whole cut to ``MAX_TAIL_CHARS`` by dropping the start of ``tail``. ``tail`` itself when nothing matched."""
+    """``tail`` with a ``failures:`` preface naming the first of ``names`` that fit in ``MAX_FAILURE_LIST_CHARS``
+    (and how many of ``count`` are left out), the whole cut to ``MAX_TAIL_CHARS`` by dropping the start of
+    ``tail``. ``tail`` itself when nothing matched."""
     if not count:
         return tail
-    lines = ["failures:", *names]
-    if count > len(names):
-        lines.append(f"... and {count - len(names)} more")
+    kept, used = [], 0
+    for name in names:
+        used += len(name) + 1
+        if used > MAX_FAILURE_LIST_CHARS:
+            break
+        kept.append(name)
+    lines = ["failures:", *kept]
+    if count > len(kept):
+        lines.append(f"... and {count - len(kept)} more")
     preface = ("\n".join(lines) + "\n--- output tail ---\n")[:MAX_TAIL_CHARS]
     room = MAX_TAIL_CHARS - len(preface)
     return preface + (tail[-room:] if room > 0 else "")
