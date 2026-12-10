@@ -6,9 +6,8 @@ Attest-side cases: Maintain Docs, Reconcile Spec, Kane and the Attest side of th
 bridge. This gate runs the **SyberWork side of the bridge row**. The two gates
 are separate, and neither one's result says anything about the other.
 
-- Job: `G3 Bridge adversarial pass` in `.github/workflows/g3-bridge-adversarial-pass.yml`.
-  It has its own workflow, so it does not touch `ci.yml` (G8), `factory-gates.yml`
-  (G6) or `g2-bridge-quota-floor.yml` (G2).
+- Job: `G3 Bridge adversarial pass` in `.github/workflows/gates.yml`.
+  It is its own job there, separate from `ci.yml` (G8) and the other gates.
 - Gate: `scripts/g3_bridge_adversarial_pass.py`. Gate controls: `tests/test_g3_bridge_adversarial_pass.py`.
 - Whether the job is required is decided by branch protection. This change does not set it.
 

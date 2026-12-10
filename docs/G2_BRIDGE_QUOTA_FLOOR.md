@@ -10,8 +10,8 @@ SyberWork bridge cells.
 |---|---|---|---|---|---|---|---|---|
 | §1 minimum, SyberWork bridge (N3/N4) | 3 | 3 | 3 | 2 | 4 | 1 | 6 | **22** |
 
-- Job: `G2 Bridge quota floor` in `.github/workflows/g2-bridge-quota-floor.yml`.
-  It has its own workflow, so it does not touch `ci.yml` (G8) or `factory-gates.yml` (G6).
+- Job: `G2 Bridge quota floor` in `.github/workflows/gates.yml`.
+  It is its own job there, separate from `ci.yml` (G8) and the other gates.
 - Counter: `scripts/g2_bridge_quota_floor.py`. Gate controls: `tests/test_g2_bridge_quota_floor.py`.
 - Whether the job is required is decided by branch protection. This change does not set it.
 
