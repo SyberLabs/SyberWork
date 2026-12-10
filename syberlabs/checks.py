@@ -95,6 +95,12 @@ MAX_FAILURE_LIST_CHARS = 1024
 # Control characters other than tab, written as ``\xNN`` in a kept line before it is cut, so a failure line cannot
 # carry a terminal escape sequence or a carriage return into the record or the views.
 _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+# The largest N a preface's ``... and N more`` line may state; ``failure_names`` refuses a preface with a larger one.
+# A check's output is capped at 1,048,576 bytes (checked every 50 ms) and a counted line takes at least seven bytes,
+# so a count the writer records stays far below it: a billion would need over 7 GB written between two checks.
+# N is written in ASCII digits with no leading zero, at most nine of them.
+MAX_FAILURE_COUNT = 999_999_999
+_OMITTED = re.compile(r"\.\.\. and ([1-9][0-9]{0,8}) more")
 # Bytes of one output line kept for matching; the rest of a longer line is skipped, so a line with no newline
 # costs this much memory however long it is.
 FAILURE_LINE_BYTES = 1024
@@ -238,8 +244,17 @@ class _Failures:
                 or _PYTEST_FAILURE.match(line) or (after and _UNITTEST_FAILURE.match(line))):
             self.count += 1
             if len(self.names) < MAX_FAILURES:
-                name = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", line)
-                self.names.append(name if len(name) <= MAX_FAILURE_CHARS else name[:MAX_FAILURE_CHARS - 3] + "...")
+                self.names.append(_cut_name(escape_controls(line)))
+
+
+def escape_controls(text: str) -> str:
+    """``text`` with every control character but tab (C0, DEL and C1) written as ``\\xNN``. Applying it twice gives
+    what applying it once gives: the escapes it writes hold no control character."""
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _cut_name(name: str) -> str:
+    return name if len(name) <= MAX_FAILURE_CHARS else name[:MAX_FAILURE_CHARS - 3] + "..."
 
 
 def _with_failures(tail: str, names: list[str], count: int) -> str:
@@ -264,13 +279,30 @@ def _with_failures(tail: str, names: list[str], count: int) -> str:
 
 def failure_names(tail: str) -> list[str]:
     """The lines of a recorded tail's ``failures:`` preface: the failure lines, then ``... and N more`` when
-    some were left out. ``[]`` for a tail without one. Bounded whatever the tail holds: at most
-    ``MAX_FAILURES`` failure lines and the count line, each at most ``MAX_FAILURE_CHARS`` characters."""
+    some were left out. ``[]`` for a tail without one, and for a tail whose preface ``_with_failures`` could not
+    have written.
+
+    A failed check whose output matched no failure line keeps its raw tail, as every record made before the preface
+    existed does, and that output can start with ``failures:``. So the preface is checked against what the writer
+    produces before any line of it is used: ``failures:`` first; then at most ``MAX_FAILURES`` lines, each non-empty
+    and at most ``MAX_FAILURE_CHARS`` characters, that take at most ``MAX_FAILURE_LIST_CHARS`` characters with their
+    newlines, and of which none but the last starts with ``... and ``; then, optionally, exactly ``... and N more``
+    with N from 1 to ``MAX_FAILURE_COUNT``; then the first ``--- output tail ---`` line. Any difference gives ``[]``.
+    Each failure line returned has its control characters escaped (``escape_controls``, the writer's rule) and is cut
+    to ``MAX_FAILURE_CHARS``, whatever the record holds."""
     if not tail.startswith("failures:\n") or "\n--- output tail ---\n" not in tail:
         return []
     lines = tail[len("failures:\n"):tail.index("\n--- output tail ---\n")].split("\n")
-    more = [lines.pop()] if lines and lines[-1].startswith("... and ") else []
-    return [line[:MAX_FAILURE_CHARS] for line in lines[:MAX_FAILURES] + more]
+    names, more = lines, []
+    counted = _OMITTED.fullmatch(lines[-1])
+    if counted:
+        if int(counted.group(1)) > MAX_FAILURE_COUNT:
+            return []
+        names, more = lines[:-1], [lines[-1]]
+    if (len(names) > MAX_FAILURES or sum(len(name) + 1 for name in names) > MAX_FAILURE_LIST_CHARS
+            or any(not name or len(name) > MAX_FAILURE_CHARS or name.startswith("... and ") for name in names)):
+        return []
+    return [_cut_name(escape_controls(name)) for name in names] + more
 
 
 def _environment(home: Path, candidate: str, base: str | None = None) -> dict:

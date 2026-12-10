@@ -40,7 +40,7 @@ from syberlabs import critic
 from syberlabs import githits
 from syberlabs import metrics
 from syberlabs.build import ACT_CLASSES, Kit, hint
-from syberlabs.checks import MAX_FAILURE_CHARS, MAX_FAILURES, failure_names
+from syberlabs.checks import MAX_FAILURE_CHARS, MAX_FAILURE_COUNT, MAX_FAILURES, escape_controls, failure_names
 from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
@@ -112,14 +112,18 @@ def _print_receipt(receipt) -> None:
 # The failure names a human-readable view repeats at its very end, so a reader that keeps only the end of the output
 # (Syber's builder keeps the last 800 characters of ``propose``) still sees which tests failed. ``check``: at most
 # CHECK_FAILURES lines in all, each at most checks.MAX_FAILURE_CHARS characters. ``propose``: the last
-# PROPOSE_CANDIDATES failed candidates, each a header of at most PROPOSE_HEAD_CHARS characters and at most
-# PROPOSE_FAILURES lines of at most PROPOSE_LINE_CHARS, so one candidate's lines stay under 800 characters.
+# PROPOSE_CANDIDATES failed candidates, each a header of at most PROPOSE_HEAD_CHARS characters, at most
+# PROPOSE_FAILURES lines of at most PROPOSE_LINE_CHARS and an omission line of at most OMITTED_CHARS, so one
+# candidate's lines stay within 800 characters: 150 + 5 x 120 + 32, with six newlines, is 788.
 CHECK_FAILURES = MAX_FAILURES
 PROPOSE_CANDIDATES = 8
 PROPOSE_FAILURES = 5
 PROPOSE_HEAD_CHARS = 150
 PROPOSE_LINE_CHARS = 120
-_MORE = re.compile(r"\.\.\. and (\d+) more")
+# ``... and N more``: N is shown up to checks.MAX_FAILURE_COUNT and a larger sum as that number and '+', so the line,
+# indent included, is at most 25 characters; it is cut to OMITTED_CHARS as well.
+OMITTED_CHARS = 32
+_MORE = re.compile(r"\.\.\. and ([1-9][0-9]{0,8}) more")
 # The names are lines the failed check's own output printed (checks.py collects them from it), so both headings call
 # them runner-reported: they say what the runner printed, not what the host verified.
 CHECK_FAILURES_HEADING = "--- failures (runner-reported) ---"
@@ -132,9 +136,16 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
+def _omitted(count: int, indent: str = "") -> str:
+    shown = str(count) if count <= MAX_FAILURE_COUNT else f"{MAX_FAILURE_COUNT}+"
+    return _cut(f"{indent}... and {shown} more", OMITTED_CHARS)
+
+
 def _named_failures(checks) -> tuple[list[tuple[str, str]], int]:
     """``(check name, failure line)`` for each failure line in the recorded tails of the checks that did not pass,
-    read with ``checks.failure_names``, and how many more those records counted without listing."""
+    read with ``checks.failure_names``, and how many more those records counted without listing. ``failure_names``
+    returns nothing from a tail whose preface the writer could not have written, and each line is escaped again here
+    with the writer's rule before any view prints it."""
     named, more = [], 0
     for check in checks:
         if check["state"] in ("passed", "not_run"):
@@ -144,7 +155,7 @@ def _named_failures(checks) -> tuple[list[tuple[str, str]], int]:
             if counted:
                 more += int(counted.group(1))
             else:
-                named.append((check["name"], line))
+                named.append((check["name"], escape_controls(line)))
     return named, more
 
 
@@ -158,7 +169,7 @@ def check_failures_block(checks) -> list[str]:
     shown = named[:CHECK_FAILURES]
     more += len(named) - len(shown)
     return ([CHECK_FAILURES_HEADING] + [_cut(f"{check}: {line}", MAX_FAILURE_CHARS) for check, line in shown]
-            + ([f"... and {more} more"] if more else []))
+            + ([_omitted(more)] if more else []))
 
 
 def failed_candidates_block(views: list[dict]) -> list[str]:
@@ -185,7 +196,7 @@ def failed_candidates_block(views: list[dict]) -> list[str]:
         lines += [_cut(f"  {check}: {line}", PROPOSE_LINE_CHARS) for check, line in found[:PROPOSE_FAILURES]]
         more += max(0, len(found) - PROPOSE_FAILURES)
         if more:
-            lines.append(f"  ... and {more} more")
+            lines.append(_omitted(more, "  "))
     return lines
 
 
