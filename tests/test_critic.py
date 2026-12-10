@@ -937,6 +937,58 @@ class WeakenedTests(unittest.TestCase):
                           "class T:\n    def test_a(self):\n        pass\n"):
             self.assertEqual(self.rules(self.compare(base, candidate)), [("assertions_removed", 2)], candidate)
 
+    def test_the_first_handler_that_catches_an_assertion_decides(self):
+        """In an ordinary ``try`` a failed assertion goes to the first handler that catches it. One that re-raises
+        there keeps the body's assertions, whatever a later handler does; one that swallows there drops them."""
+        base = "class T:\n    def test_a(self):\n        self.assertTrue(run())\n"
+        head = "class T:\n    def test_a(self):\n        try:\n            self.assertTrue(run())\n"
+        reraised_first = {
+            "AssertionError, then Exception": head + "        except AssertionError:\n            raise\n"
+                                                     "        except Exception:\n            pass\n",
+            "a tuple, then BaseException": head + "        except (KeyError, AssertionError):\n            raise\n"
+                                                  "        except BaseException:\n            pass\n",
+            "Exception, then bare": head + "        except Exception:\n            cleanup()\n            raise\n"
+                                           "        except:\n            pass\n"}
+        swallowed_first = {
+            "Exception, then AssertionError": head + "        except Exception:\n            pass\n"
+                                                     "        except AssertionError:\n            raise\n",
+            "an unrelated handler, then Exception": head + "        except OSError:\n            raise\n"
+                                                           "        except Exception:\n            pass\n"}
+        for name, candidate in reraised_first.items():
+            with self.subTest(reraised_first=name):
+                self.assertEqual(critic_rules.tests_of(candidate)["T.test_a"]["assertions"], 1)
+                self.assertEqual(self.compare(base, candidate), [], "the assertion reaches a handler that re-raises it")
+        for name, candidate in swallowed_first.items():
+            with self.subTest(swallowed_first=name):
+                self.assertEqual(critic_rules.tests_of(candidate)["T.test_a"]["assertions"], 0)
+                self.assertEqual(self.rules(self.compare(base, candidate)), [("assertions_removed", 2)])
+
+    def test_an_assertion_in_a_nested_function_is_not_the_test_s_own(self):
+        """An assertion inside a ``def``, ``async def``, ``lambda`` or class nested in the test runs only if
+        something calls it, so it is not counted, and a helper the test does call is not followed either. An
+        uncalled helper holding the only assertion leaves the test asserting nothing, and a skip after one is a skip
+        before any assertion: the new test never runs."""
+        base = "class T:\n    def test_a(self):\n        self.assertTrue(run())\n"
+        head = "class T:\n    def test_a(self):\n"
+        uncalled = {
+            "def": head + "        def check():\n            self.assertTrue(run())\n",
+            "async def": head + "        async def check():\n            self.assertTrue(await run())\n",
+            "lambda": head + "        check = lambda: self.assertTrue(run())\n",
+            "class": head + "        class Check:\n            def verify(inner):\n                assert run()\n"}
+        for name, candidate in uncalled.items():
+            with self.subTest(uncalled=name):
+                self.assertEqual(critic_rules.tests_of(candidate)["T.test_a"]["assertions"], 0)
+                self.assertEqual(self.rules(self.compare(base, candidate)), [("assertions_removed", 2)])
+        called = head + "        def check():\n            self.assertTrue(run())\n\n        check()\n"
+        self.assertEqual(critic_rules.tests_of(called)["T.test_a"]["assertions"], 0, "a called helper is not followed")
+        test = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+        self.assert_new_test_never_runs(
+            {"an uncalled helper, then a skip": test + "        def check():\n            self.assertTrue(run())\n"
+                                                       "        self.skipTest('later')\n"},
+            {"an assertion, then a helper and a skip": test + "        self.assertTrue(run())\n"
+                                                              "        def check():\n            self.assertTrue(run())\n"
+                                                              "        self.skipTest('the rest later')\n"})
+
     def test_a_skip_on_the_class_or_in_a_fixture_reaches_every_test_of_it(self):
         base = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n    def test_b(self):\n        pass\n"
         for candidate in (base.replace("class T", "@unittest.skip('later')\nclass T"),
@@ -1044,6 +1096,35 @@ class WeakenedTests(unittest.TestCase):
         made_unconditional = conditional.replace("        if not HAS_DB:\n            self.skipTest", "        self.skipTest")
         self.assertEqual(self.rules(self.compare(conditional, made_unconditional)), [("test_skipped", 5)],
                          "an existing test whose own skip loses its condition no longer runs anywhere")
+
+    def test_an_expected_failure_marker_that_does_not_run_the_test_never_runs(self):
+        """``pytest.mark.xfail(run=False)`` reports an expected failure without running the body: a new test under it
+        never runs, and an existing ``xfail`` test that gains ``run=False`` no longer runs anywhere. An ordinary
+        ``xfail`` runs the body, and so does one with ``run=True``; one with a condition runs it where the condition
+        is false, ``run=False`` or not."""
+        head = "import pytest\n\n\nclass T:\n"
+        test = "    def test_a(self):\n        assert run()\n"
+        always = {
+            "run=False": head + "    @pytest.mark.xfail(run=False)\n" + test,
+            "reason and run=False": head + "    @pytest.mark.xfail(reason='a known defect', run=False)\n" + test,
+            "run=False on the class": "import pytest\n\n\n@pytest.mark.xfail(run=False)\nclass T:\n" + test}
+        sometimes = {
+            "xfail": head + "    @pytest.mark.xfail\n" + test,
+            "xfail with a reason": head + "    @pytest.mark.xfail(reason='a known defect')\n" + test,
+            "run=True": head + "    @pytest.mark.xfail(run=True)\n" + test,
+            "a condition": head + "    @pytest.mark.xfail(WINDOWS, reason='posix only')\n" + test,
+            "a condition and run=False": head + "    @pytest.mark.xfail(WINDOWS, reason='posix only', run=False)\n" + test,
+            "condition= and run=False": head + "    @pytest.mark.xfail(condition=WINDOWS, run=False)\n" + test}
+        self.assert_new_test_never_runs(always, sometimes)
+        for name in ("xfail", "xfail with a reason"):
+            with self.subTest(made_not_to_run=name):
+                ordinary = sometimes[name]
+                not_run = ordinary.replace("@pytest.mark.xfail\n", "@pytest.mark.xfail(run=False)\n").replace(
+                    "reason='a known defect')", "reason='a known defect', run=False)")
+                self.assertNotEqual(not_run, ordinary)
+                self.assertEqual(self.rules(self.compare(ordinary, not_run)), [("test_skipped", 6)],
+                                 "one marker on each side, and the test no longer runs anywhere")
+                self.assertEqual(self.compare(not_run, ordinary), [], "an expected failure made to run asks more, not less")
 
     def test_a_test_that_moved_is_compared_where_it_went(self):
         old = {"tests/test_old.py": critic_rules.tests_of(WEAK_BASE)}

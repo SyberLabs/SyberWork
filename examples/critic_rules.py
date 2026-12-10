@@ -157,6 +157,8 @@ SKIP_ATTRIBUTES = {"__unittest_skip__"}                # set on a class: none of
 EXPECTING_FAILURE_ATTRIBUTES = {"__unittest_expecting_failure__"}  # set on a class: its tests run, and passing fails them
 SKIPPING_FIXTURES = {"setUp", "asyncSetUp", "setUpClass"}  # a skip raised here skips every test of the class
 SWALLOWED = {"AssertionError", "Exception", "BaseException"}
+TRY_STAR = getattr(ast, "TryStar", None)               # ``try``/``except*``, Python 3.11 and later
+NOT_THE_TESTS_OWN = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)  # bodies a test's assertions exclude
 ASSERTING_CALLS = {"pytest.raises", "pytest.warns", "pytest.fail"}
 SCRIPT_TEST_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 SCRIPT_SKIP = re.compile(r"\b(?:it|test|describe|suite|context)\.(?:skip|todo|only|fixme)\s*\(|\bx(?:it|describe|test)\s*\(")
@@ -726,10 +728,24 @@ def exposure_findings(added: dict) -> list:
 
 def _marker(names: _Scan, decorator) -> str | None:
     """``always``, ``sometimes`` or ``expected`` for a decorator that changes what a test's result means
-    (``unittest.skip``, ``pytest.mark.skipif``, ``unittest.expectedFailure``, ...), None for any other."""
+    (``unittest.skip``, ``pytest.mark.skipif``, ``unittest.expectedFailure``, ...), None for any other.
+    ``pytest.mark.xfail(run=False)`` with a literal ``False`` and no condition is ``always``: pytest reports the
+    expected failure without running the body. With a condition (a positional argument or ``condition=``) the body
+    runs where the condition is false, so it stays ``expected``."""
     last = (names.name(decorator.func if isinstance(decorator, ast.Call) else decorator) or "").rsplit(".", 1)[-1]
+    if last in EXPECTED_TO_FAIL and _never_runs(decorator):
+        return "always"
     return "always" if last in SKIP_ALWAYS else "sometimes" if last in SKIP_SOMETIMES else \
         "expected" if last in EXPECTED_TO_FAIL else None
+
+
+def _never_runs(decorator) -> bool:
+    """True for an expected-failure marker called with a literal ``run=False`` and no condition."""
+    if not isinstance(decorator, ast.Call) or decorator.args:
+        return False
+    keywords = {keyword.arg: keyword.value for keyword in decorator.keywords if keyword.arg is not None}
+    run = keywords.get("run")
+    return "condition" not in keywords and isinstance(run, ast.Constant) and run.value is False
 
 
 def _skip_calls(names: _Scan, node) -> int:
@@ -752,8 +768,10 @@ def _skips_always(names: _Scan, function, *, test: bool = False) -> bool:
     ``pytest.skip(...)``, ``pytest.xfail(...)`` or ``raise SkipTest`` as a statement at the top of its body, before
     any ``return``. (``pytest.xfail(...)`` called this way ends the test where it stands, unlike the ``xfail``
     marker, under which the test runs.) For a test itself (``test=True``) the stop must also come before any
-    statement that holds an assertion: a test that asserts and then skips has asserted something. One under an
-    ``if``, a ``try``, a ``with`` or a loop is a skip under a condition and does not count here."""
+    statement that holds an assertion: a test that asserts and then skips has asserted something. An assertion
+    inside a nested function, lambda or class is not the test's own (``_assertions``), so a helper defined there and
+    never called does not end this. One under an ``if``, a ``try``, a ``with`` or a loop is a skip under a condition
+    and does not count here."""
     for statement in function.body:
         if isinstance(statement, ast.Return):
             return False
@@ -785,11 +803,17 @@ def _is_assertion(names: _Scan, node) -> bool:
     return names.name(func) in ASSERTING_CALLS
 
 
-def _swallows(names: _Scan, handler: ast.ExceptHandler) -> bool:
-    """A handler that catches a failed assertion and lets the test go on: bare, or for ``AssertionError``,
-    ``Exception`` or ``BaseException``, with no ``raise`` and no assertion of its own in its body."""
+def _catches(names: _Scan, handler: ast.ExceptHandler) -> bool:
+    """A handler that a failed assertion reaches: bare, or for ``AssertionError``, ``Exception`` or
+    ``BaseException``, alone or in a tuple."""
     kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
-    if handler.type is not None and not any((names.name(kind) or "").rsplit(".", 1)[-1] in SWALLOWED for kind in kinds):
+    return handler.type is None or any((names.name(kind) or "").rsplit(".", 1)[-1] in SWALLOWED for kind in kinds)
+
+
+def _swallows(names: _Scan, handler: ast.ExceptHandler) -> bool:
+    """A handler that catches a failed assertion and lets the test go on: one that ``_catches`` it, with no
+    ``raise`` and no assertion of its own in its body."""
+    if not _catches(names, handler):
         return False
     return not any(isinstance(node, ast.Raise) or _is_assertion(names, node) for part in handler.body for node in ast.walk(part))
 
@@ -803,10 +827,23 @@ def _suppresses(names: _Scan, expression) -> bool:
 
 def _assertions(names: _Scan, node) -> int:
     """The assertions under ``node`` that can fail the test. Not counted: those in a ``try`` whose handler
-    swallows them, under ``contextlib.suppress`` of the same, or under a constant-false ``if``."""
+    swallows them, under ``contextlib.suppress`` of the same, or under a constant-false ``if``; and those inside a
+    nested function, ``lambda`` or class, which are not the test's own: one runs only if something calls it, and a
+    helper the test does call is not followed either.
+
+    In an ordinary ``try`` a failed assertion goes to the first handler that ``_catches`` it, so the body counts
+    unless that handler swallows it: ``except AssertionError: raise`` before ``except Exception: pass`` keeps the
+    body's assertions. In a ``try``/``except*`` the body is dropped when any handler swallows."""
+    if isinstance(node, NOT_THE_TESTS_OWN):
+        return 0
     if isinstance(node, ast.Assert):
         return 1
-    if isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+    if isinstance(node, ast.Try):
+        first = next((handler for handler in node.handlers if _catches(names, handler)), None)
+        kept = [] if first is not None and _swallows(names, first) else list(node.body)
+        parts = kept + [part for handler in node.handlers for part in handler.body] + node.orelse + node.finalbody
+        return sum(_assertions(names, part) for part in parts)
+    if TRY_STAR is not None and isinstance(node, TRY_STAR):
         kept = [] if any(_swallows(names, handler) for handler in node.handlers) else list(node.body)
         parts = kept + [part for handler in node.handlers for part in handler.body] + node.orelse + node.finalbody
         return sum(_assertions(names, part) for part in parts)
