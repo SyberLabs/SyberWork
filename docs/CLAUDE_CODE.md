@@ -10,6 +10,7 @@ syberlabs propose --claude-code --lane api-hooked --trusted-tree --mcp-config gi
 syberlabs propose --claude-code --bare --guard-max-lines 3 --guard-max-chars 400   # the query guard's thresholds (defaults)
 syberlabs propose --claude-code --lane api-hooked --trusted-tree  # ANTHROPIC_API_KEY without --bare: the guard's hook runs
 syberlabs propose --claude-code --lane api-hooked --trusted-tree --githits   # GitHits through the API client (arm B)
+syberlabs propose --claude-code --bare --first-principles         # the first-principles gates in the system prompt
 ```
 
 `--githits` refuses `--bare`: Claude Code 2.1.312 does not run `--settings` hooks under `--bare` (below, the query
@@ -201,6 +202,18 @@ These arms used to run on `--bare`, where no hook screens `WebSearch`, `WebFetch
 
 Use the same `--allowed-tools` in both arms; the off arm has no GitHits server to call (`--strict-mcp-config` is always passed), so naming its tools there changes nothing. The two argv vectors differ in the last two items only, apart from the path of each call's own temporary guard settings file; the guard and its policy are the same in both arms (`tests/test_claude_code.py` pins this). The `init` event's MCP servers and their status are recorded in `signal.harness.mcp_servers`, so a reader can see that GitHits connected in the on arm.
 
+## The first-principles skill (`--first-principles`)
+
+`skills/first-principles/SKILL.md` is six gates for the proposer, in the order it passes them: **outcome** (what must be true of the tree, and which check or reader would notice if it were not), **ledger** (what the change relies on, each item tagged GIVEN, VERIFIED by reading this tree in this call, or ASSUMED), **defaults** (the parts of the usual change it was about to make without deciding to), **derive** (the edit, every changed line traced to the outcome or the ledger), **cold read** (a deletion test for each hunk and a support test for each statement, as a reviewer who has only the objective and the diff) and **cut**. It ends by telling the model that it cannot run the checks and must not say they pass.
+
+**What the flag changes.** One argv item and one signal key. The file's body, without its YAML front matter, is appended to the harness note in `--append-system-prompt` after a blank line, before the GitHits skill when `--githits` is also on. The text has no placeholder, so every call of a provider carries the same bytes. The file's SHA-256, with CRLF normalized to LF as for the GitHits skill, is recorded as `signal.harness.first_principles: {path, sha256}`, so a reader of a journal can tell which text a candidate's proposer was shown. The flag adds no tool, no hook, no environment variable and no lookup, so it runs on every lane, `--bare` included. Without it the argv is what it was (`tests/test_claude_code.py`, `FirstPrinciples`). The skill is read from the checkout beside the package, as the GitHits skill is; an installed wheel without it refuses the flag with `provider_unavailable`.
+
+**What it does not change.** Nothing the model writes about its gates is read. The stream's text never enters the journal, a candidate is the tree Claude Code left, and admission is the same ordered rules. The cold read in the skill is the proposer rereading its own work, which is not a review. The independent reader is still a critic check ([CRITIC.md](CRITIC.md)), named by a path the candidate cannot rewrite, and the checks still run on the candidate's exact tree. The skill does not change itself either: no run rewrites it. It changes by a commit, and the digest on each candidate says which version ran.
+
+**Comparing with and without.** A `claude-code` arm takes `first_principles`, a boolean ([EVAL.md](EVAL.md)). Two arms that differ in it alone differ in the appended system prompt and nowhere else, so a registered SyberEval spec can ask whether the gates change how many candidates are admitted and pass their hidden checks, and at what cost. No such eval is registered.
+
+**Claim ceiling.** Implemented, and tested with the stand-in `claude`. It has not run against a real Claude Code, so whether a model follows the gates is not known, and the effect on quality, turns and cost is unmeasured. A live run spends the operator's quota or money and is Class X.
+
 ## What is recorded, and what is not
 
 Per call, on the candidate's `signal` (all parsed by the host from the stream, bounded, and never taken from the model's text):
@@ -211,7 +224,8 @@ Per call, on the candidate's `signal` (all parsed by the host from the stream, b
 - `harness`: Claude Code's version, model, effort, the credential source name (`apiKeySource`, never a credential), the MCP servers with their status, and the lane the call ran on (`lane`);
 - `lane`, `cost_basis`, `estimated_usd`, and `skipped_paths` (how many changed files were binary, not UTF-8 or over 1 MiB, and so left out);
 - `guard`: the query guard's policy for the call, `{version, max_lines, max_chars, policy_digest}`, plus `allow_code_tools_with_mcp` or `allow_unscreened_bare` (`true`) when the operator passed that override;
-- with `--githits`: `githits` (launcher calls, records, mismatch; above) and `harness.skill`.
+- with `--githits`: `githits` (launcher calls, records, mismatch; above) and `harness.skill`;
+- with `--first-principles`: `harness.first_principles`, `{path, sha256}` of the skill file (above).
 
 Per lookup (each GitHits or web tool call), one verified `observed` event, key `lookup`, source and actor `syberlabs.host`, version `<search>.<call>.<n>`, value `{tool, query_digest, query_chars, at, ok, guard}`. The provider writes it through the search space (`SearchSpace.observe`; `GitSearchSpace.observe` records it with `Session.observe` and accepts only the key `lookup`, a value of at most 4096 bytes and a short version), so a provider built in Python keeps its lookups in the journal; there is no callback from the CLI any more. `query_digest` is the SHA-256 of the query string: `query` for WebSearch and GitHits search, `url` for WebFetch, otherwise the tool input as canonical JSON. `at` is when the host read the line (the stream carries no time of its own). `ok` is false when the stream holds no successful result for that call, or the guard blocked it. `guard` is `pass`, a rule name or `unguarded` (the query guard, above). A call's lookups are recorded before its candidate.
 

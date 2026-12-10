@@ -191,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
     propose.add_argument("--githits-arm", default="b", metavar="NAME",
                          help="for --githits: the arm's name in X-GitHits-Session-ID <thread>-<arm> and "
                               "X-GitHits-Agent syberfactory/<arm> (default b)")
+    propose.add_argument("--first-principles", action="store_true",
+                         help="for --claude-code: append skills/first-principles/SKILL.md to the proposer's system "
+                              "prompt (outcome, ledger, defaults, derive, cold read, cut); its digest is recorded in "
+                              "signal.harness.first_principles; works on every lane (docs/CLAUDE_CODE.md)")
     propose.add_argument("--max-turns", type=int, help="for --claude-code: claude --max-turns")
     propose.add_argument("--lane", choices=("api", "api-hooked", "subscription_local", "seat_team_enterprise",
                                             "provider_3p"),
@@ -650,7 +654,8 @@ def _run(kit: Kit, args) -> int:
                                           allow_code_tools_with_mcp=args.allow_code_tools_with_mcp,
                                           allow_unscreened_bare=args.allow_unscreened_bare,
                                           githits=args.githits, arm=args.githits_arm,
-                                          thread_label=thread.id if args.githits else None)
+                                          thread_label=thread.id if args.githits else None,
+                                          first_principles=args.first_principles)
             found = thread.propose(provider, seed=args.seed)
         else:
             provider = CommandProvider(split_command(args.provider_command), name=args.name or "command", revision=args.revision,

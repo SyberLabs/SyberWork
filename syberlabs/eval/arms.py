@@ -11,8 +11,8 @@ An arm is an object in the spec's ``arms`` list (``spec.ARM_SCHEMA``). ``kind`` 
   stopping at the first pass, population ``min(4, K)`` unless given, the E3 harness's shape;
 - ``evolve_jev``: the same provider with ``JevPolicy``, its price prior from the contract's price table;
 - ``claude-code``: ``claude_code.ClaudeCodeProvider`` with ``lane``, ``bare``, ``trusted_tree``, ``tools``,
-  ``max_turns``, ``mcp_config`` and ``executable`` (a stand-in ``claude`` for tests), and ``githits`` passed through
-  by name to the provider's keyword of that name;
+  ``max_turns``, ``mcp_config`` and ``executable`` (a stand-in ``claude`` for tests), and ``githits`` and
+  ``first_principles`` passed through by name to the provider's keywords of those names;
   a ``githits`` arm's lookups carry the run's thread and the arm's name (``X-GitHits-Session-ID``, ``-Agent``).
   ``check`` refuses at spec validation what the provider would refuse when built: ``githits`` with ``bare`` (no
   ``--settings`` hook runs under ``--bare``), ``bare`` with lane ``api-hooked`` (that lane is the API key without
@@ -56,7 +56,8 @@ from syberlabs.eval.spec import HARNESS
 
 JSON_ADAPTER_KINDS = ("single", "repair", "evolve", "evolve_jev")
 EVOLVE_ONLY = ("population", "generations", "crossover_every")
-CLAUDE_ONLY = ("lane", "bare", "trusted_tree", "tools", "max_turns", "githits", "mcp_config", "executable")
+CLAUDE_ONLY = ("lane", "bare", "trusted_tree", "tools", "max_turns", "githits", "first_principles", "mcp_config",
+               "executable")
 # Removed from the environment while an arm proposes; restored after (the certificate seed variable is added).
 WITHHELD_ENV = ("GITHUB_TOKEN", "GH_TOKEN")
 NOMINAL_CALL = (2000, 500)  # tokens in, out: Jev's prior price of one mutation
@@ -248,6 +249,8 @@ def build(arm: dict, *, repo: Path, budget: dict, prices: dict | None, harness: 
         options["githits"] = arm["githits"]
         if arm["githits"]:
             options.update(arm=githits_arm(arm["name"]), thread_label=thread_label)
+    if "first_principles" in arm:
+        options["first_principles"] = arm["first_principles"]
     provider = ClaudeCodeProvider(repo, **options)
     provider.feedback_filter = feedback_filter(hidden_feedback, sent)  # the RepairProvider hook it inherits
     return provider

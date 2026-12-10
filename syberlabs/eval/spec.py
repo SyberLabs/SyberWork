@@ -91,6 +91,7 @@ ARM_SCHEMA = {
                   "items": {"type": "string", "minLength": 1, "maxLength": 128}},
         "max_turns": {"type": "integer", "minimum": 1, "maximum": 1000},
         "githits": {"type": "boolean"},
+        "first_principles": {"type": "boolean"},
         "mcp_config": {"type": "string", "minLength": 1, "maxLength": 4096},
         "executable": _ARGV,
         "notes": _TEXT,

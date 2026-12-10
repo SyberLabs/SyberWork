@@ -375,6 +375,31 @@ class Arms(unittest.TestCase):
         self.assertTrue(arms.check(dict(arm, adapter=SIM), self.BUDGET))
         self.assertTrue(arms.check(dict(arm, bare=True), self.BUDGET), "--bare with a login lane")
 
+    def test_claude_code_passes_first_principles_by_name_so_two_arms_can_differ_in_it_alone(self):
+        repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, repo, True)
+        git(repo, "init", "-q")  # the provider reads its repository with git
+        control = {"name": "control", "kind": "claude-code", "model": "claude-sonnet-5-5", "effort": "medium",
+                   "lane": "subscription_local", "trusted_tree": True,
+                   "executable": ["{python}", "-c", "print('2.1.309 (Claude Code)')"]}  # a stand-in
+        treatment = dict(control, name="gates", first_principles=True)
+        for arm in (control, treatment, dict(control, first_principles=False)):
+            self.assertEqual(arms.check(arm, self.BUDGET), [])
+            self.assertEqual(spec.validate_schema(arm, spec.ARM_SCHEMA), [])
+        off = arms.build(control, repo=repo, budget=self.BUDGET, prices=PRICES)
+        on = arms.build(treatment, repo=repo, budget=self.BUDGET, prices=PRICES)
+        self.assertIsNone(off.first_principles)
+        self.assertEqual(on.first_principles[1], hashlib.sha256(
+            (spec.HARNESS / "skills" / "first-principles" / "SKILL.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+        note = off.command().index("--append-system-prompt") + 1
+        self.assertEqual([i for i, (x, y) in enumerate(zip(off.command(), on.command())) if x != y], [note],
+                         "the two arms' calls differ in the appended system prompt and nowhere else")
+        self.assertNotEqual(arms.arm_digest(treatment), arms.arm_digest(dict(treatment, first_principles=False)))
+        self.assertTrue(arms.check({"name": "s", "kind": "single", "model": "m", "effort": "e", "adapter": SIM,
+                                    "first_principles": True}, self.BUDGET), "a claude-code option on another kind")
+        self.assertTrue(spec.validate_schema(dict(treatment, first_principles="yes"), spec.ARM_SCHEMA),
+                        "a boolean, nothing else")
+
     def test_claude_code_lane_refusals_are_the_providers_at_spec_validation(self):
         """guard-lane-2, L2 of #155's verification: a spec whose claude-code arm the provider would refuse when
         built (githits with bare, bare with api-hooked, api without bare; and M1's unscreened lookups on bare) is

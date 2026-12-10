@@ -1592,6 +1592,120 @@ class GitHitsLauncher(ClaudeCodeCase):
         self.assertEqual(item["githits_lookups"]["value"], 1)
 
 
+# The committed blob's SHA-256 of skills/first-principles/SKILL.md: what signal.harness.first_principles records on
+# every platform. A change to the skill's text changes this line in the same commit, on purpose.
+FIRST_PRINCIPLES_SHA256 = "895b92b4952806a8aff5b1ca919cdbeec8146661b23589fa60079cbfd430f4c8"
+FIRST_PRINCIPLES_FILE = "skills/first-principles/SKILL.md"
+
+
+class FirstPrinciples(ClaudeCodeCase):
+    """--first-principles: the gates in skills/first-principles/SKILL.md ride in the appended system prompt and
+    their digest is on the candidate. Nothing else about a call changes, and nothing the model says about its own
+    gates is read: the stand-in never mentions them, and its candidate is registered and checked as any other."""
+
+    def test_off_is_unchanged_and_on_differs_only_in_the_appended_prompt_and_one_signal(self):
+        kit = self.kit()
+        claude = self.stand_in("fp", lookups=[])
+        off = ClaudeCodeProvider(kit.repo, bare=True, executable=claude, max_calls=1)
+        on = ClaudeCodeProvider(kit.repo, bare=True, executable=claude, max_calls=1, first_principles=True)
+        text, digest = claude_code.first_principles_skill()
+        self.assertEqual(digest, FIRST_PRINCIPLES_SHA256, "the committed blob's digest")
+        argv_off, argv_on = off.command("S"), on.command("S")
+        note = argv_off.index("--append-system-prompt") + 1
+        self.assertEqual(argv_off[note], TODAY_NOTE, "without the flag the note is what main built before")
+        self.assertEqual(argv_on[note], TODAY_NOTE + "\n\n" + text, "the note, a blank line, the file's body")
+        self.assertEqual(len(argv_off), len(argv_on))
+        self.assertEqual([i for i, (x, y) in enumerate(zip(argv_off, argv_on)) if x != y], [note])
+        signals = {}
+        for name, provider in (("off", off), ("on", on)):
+            thread = kit.start(f"Add a CSV export ({name})", paths=["src/", "tests/"])
+            [candidate] = thread.propose(provider)
+            self.assertEqual(candidate.evaluation, "passed", "the checks decide, with or without the skill")
+            signals[name] = candidate.signal
+        self.assertNotIn("first_principles", signals["off"]["harness"])
+        self.assertEqual(signals["on"]["harness"]["first_principles"],
+                         {"path": FIRST_PRINCIPLES_FILE, "sha256": FIRST_PRINCIPLES_SHA256})
+        self.assertNotIn("skill", signals["on"]["harness"], "that key is the GitHits skill's")
+        self.assertEqual({**signals["on"], "harness": {k: v for k, v in signals["on"]["harness"].items()
+                                                       if k != "first_principles"}}, signals["off"],
+                         "one key differs between the two candidates' signals")
+        run_off, run_on = self.runs("fp")
+        self.assertEqual(run_off["argv"][run_off["argv"].index("--append-system-prompt") + 1], TODAY_NOTE)
+        self.assertEqual(run_on["argv"][run_on["argv"].index("--append-system-prompt") + 1], TODAY_NOTE + "\n\n" + text,
+                         "what Claude Code was started with")
+        self.assertEqual(run_on["prompt"].split("\n\n")[1:], run_off["prompt"].split("\n\n")[1:],
+                         "the task prompt on standard input is the adapter's in both")
+
+    def test_with_githits_the_gates_come_before_the_githits_skill(self):
+        kit = self.kit()
+        with mock.patch.dict(os.environ, {githits.TOKEN_ENV: "test-not-a-token"}):  # construction only: no request
+            both = ClaudeCodeProvider(kit.repo, trusted_tree=True, executable=VERSION_ONLY, githits=True,
+                                      first_principles=True)
+            alone = ClaudeCodeProvider(kit.repo, trusted_tree=True, executable=VERSION_ONLY, githits=True)
+        launcher = "C:/tmp/syberlabs-guard-1/githits"
+        text, _ = claude_code.first_principles_skill()
+        argv_both, argv_alone = both.command("S", launcher), alone.command("S", launcher)
+        note = argv_both.index("--append-system-prompt") + 1
+        self.assertEqual(argv_alone[note], TODAY_NOTE + "\n\n" + alone.skill_prompt(launcher), "arm B's note, unchanged")
+        self.assertEqual(argv_both[note], TODAY_NOTE + "\n\n" + text + "\n\n" + both.skill_prompt(launcher))
+        self.assertEqual([i for i, (x, y) in enumerate(zip(argv_alone, argv_both)) if x != y], [note])
+        self.assertLess(len(argv_both[note]), 20000, "both skills ride in argv; Windows allows 32,767 characters")
+
+    def test_the_skill_names_its_gates_and_claims_nothing_for_the_proposer(self):
+        text, digest = claude_code.first_principles_skill()
+        data = claude_code.FIRST_PRINCIPLES_PATH.read_bytes()
+        self.assertEqual(digest, hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest())
+        self.assertFalse(text.startswith("---"), "the front matter stays out of the prompt")
+        self.assertNotIn("license:", text)
+        self.assertNotIn("{", text, "no placeholder: every call gets the same bytes")
+        for words in ("## 1. Outcome", "## 2. Ledger", "## 3. Defaults", "## 4. Derive", "## 5. Cold read", "## 6. Cut",
+                      "GIVEN", "VERIFIED", "ASSUMED", "Deletion test", "Support test",
+                      "Do not say that tests pass", "Only their results decide"):
+            self.assertIn(words, text)
+        self.assertLess(len(data), 6000, "it rides in argv; keep it well under Windows' limit")
+        front = data.decode("utf-8").split("---")[1]
+        for words in ("name: first-principles", "license: Apache-2.0"):
+            self.assertIn(words, front)
+
+    def test_the_digest_is_the_blobs_whatever_the_checkouts_line_endings_and_a_missing_file_is_refused(self):
+        text, _ = claude_code.first_principles_skill()
+        lf = claude_code.FIRST_PRINCIPLES_PATH.read_bytes().replace(b"\r\n", b"\n")
+        with tempfile.TemporaryDirectory() as folder:
+            for name, data in (("crlf", lf.replace(b"\n", b"\r\n")), ("lf", lf)):
+                copy = Path(folder) / name / "SKILL.md"
+                copy.parent.mkdir()
+                copy.write_bytes(data)
+                with self.subTest(endings=name), mock.patch("syberlabs.claude_code.FIRST_PRINCIPLES_PATH", copy):
+                    self.assertEqual(claude_code.first_principles_skill(), (text, FIRST_PRINCIPLES_SHA256))
+            with mock.patch("syberlabs.claude_code.FIRST_PRINCIPLES_PATH", Path(folder) / "absent" / "SKILL.md"):
+                with self.assertRaises(Rejected) as refused:
+                    ClaudeCodeProvider(self.kit().repo, bare=True, executable=VERSION_ONLY, first_principles=True)
+        self.assertEqual(refused.exception.code, "provider_unavailable")
+        self.assertIn("--first-principles needs it", str(refused.exception))
+
+    def test_the_flag_from_the_terminal(self):
+        out, err = io.StringIO(), io.StringIO()
+
+        def run_cli(*args, env=None):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.dict(os.environ, env or {}):
+                return cli(["--repo", str(self.root), "--home", str(self.root / ".syberlabs"),
+                            "--actor", "dev@example.test", *args])
+        self.assertEqual(run_cli("init"), 0)
+        self.assertEqual(run_cli("start", "Add a CSV export for report rows", "--paths", "src", "tests"), 0)
+        env = {BIN_ENV: " ".join(self.stand_in("cli-fp", lookups=[]))}
+        code = run_cli("propose", "--claude-code", "--trusted-tree", "--max-calls", "1", "--first-principles", env=env)
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        [run] = self.runs("cli-fp")
+        text, _ = claude_code.first_principles_skill()
+        self.assertEqual(run["argv"][run["argv"].index("--append-system-prompt") + 1], TODAY_NOTE + "\n\n" + text)
+        exported = self.root.parent / "cli-fp-export.json"
+        self.assertEqual(run_cli("export", "--out", str(exported)), 0)
+        events = json.loads(exported.read_text(encoding="utf-8"))["events"]
+        [registered] = [e["body"] for e in events if e.get("kind") == "candidate_registered"]
+        self.assertEqual(registered["signal"]["harness"]["first_principles"],
+                         {"path": FIRST_PRINCIPLES_FILE, "sha256": FIRST_PRINCIPLES_SHA256})
+
+
 class StreamParsing(unittest.TestCase):
     def test_server_tools_errors_and_unparsable_lines(self):
         lines = [("t0", "not json"),

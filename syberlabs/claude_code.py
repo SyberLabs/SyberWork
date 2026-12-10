@@ -52,6 +52,13 @@ environment loses every GitHits variable (``githits_variable``: ``GITHITS_*`` an
 included), so arm A holds no GitHits credential. An ``mcp_config`` run keeps them: a GitHits MCP server, its child,
 may read its token from that environment.
 
+The first-principles skill (``first_principles=True``, ``--first-principles``; ``docs/CLAUDE_CODE.md``, The
+first-principles skill). The body of ``skills/first-principles/SKILL.md`` is appended to the harness note, before
+the GitHits skill when both are on, and its SHA-256 is recorded on ``signal.harness.first_principles``. It adds no
+tool, no hook and no variable, so it runs on every lane, and without it the argv is what it was. The text is an
+instruction to the proposer and nothing more: what the model says about its own gates is never read, and the
+checks and the critic decide as before.
+
 The query guard (``syberlabs.query_guard``). Every call runs with ``--settings FILE``, a temporary settings document
 the host writes in its own directory outside the worktree that holds one ``PreToolUse`` hook and nothing else: the
 host's own ``query_guard.py`` by absolute path, matched to ``mcp__githits__*``, ``WebSearch`` and ``WebFetch``. It
@@ -224,6 +231,9 @@ RECORDS_DIR = "githits-records"           # the client's record directory, besid
 GITHITS_ENTRY = Path(__file__).resolve().parent / "githits_cli_entry.py"  # the host checkout's, by absolute path
 SKILL_PATH = Path(__file__).resolve().parents[1] / "skills" / "githits" / "SKILL.md"
 SKILL_NAME = "skills/githits/SKILL.md"
+# The first-principles skill (``first_principles=True``): text appended to the harness note, no tool and no hook.
+FIRST_PRINCIPLES_PATH = Path(__file__).resolve().parents[1] / "skills" / "first-principles" / "SKILL.md"
+FIRST_PRINCIPLES_NAME = "skills/first-principles/SKILL.md"
 LAUNCHER_PLACEHOLDER = "{launcher}"
 CLIENT_TOOL = "githits."                  # a lookup fact from a client record: ``githits.<op>``
 UNRECORDED_OP = "unrecorded"              # ``githits.unrecorded``: a failed call's launcher call that left no record
@@ -308,21 +318,33 @@ def built_in_tools(tools: Sequence[str]) -> list[str]:
     return found
 
 
+def _skill_file(path: Path, name: str, option: str) -> tuple[str, str]:
+    """``(body, SHA-256)`` of a skill file beside this package: the YAML front matter left out of the body, the
+    digest of the file with CRLF normalized to LF."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise Rejected("provider_unavailable", f"{name} is not beside this package; {option} needs it") from None
+    text = data.decode("utf-8").replace("\r\n", "\n")
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        text = text[end + 5:] if end >= 0 else text
+    return text.strip() + "\n", hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
 def githits_skill() -> tuple[str, str]:
     """``(prompt template, SHA-256 of SKILL.md)``: the adapted GitHits skill from the host checkout, its YAML front
     matter (name, license, source, changes) left out of the prompt. Like the adapter's prompt, it lives in the
     repository beside the package, not in the wheel. The digest is of the file with CRLF normalized to LF, so a
     Windows checkout with ``core.autocrlf`` records the committed blob's digest, as a POSIX one does
     (``.gitattributes`` also checks ``skills/**`` out with LF)."""
-    try:
-        data = SKILL_PATH.read_bytes()
-    except OSError:
-        raise Rejected("provider_unavailable", f"{SKILL_NAME} is not beside this package; --githits needs it") from None
-    text = data.decode("utf-8").replace("\r\n", "\n")
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        text = text[end + 5:] if end >= 0 else text
-    return text.strip() + "\n", hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+    return _skill_file(SKILL_PATH, SKILL_NAME, "--githits")
+
+
+def first_principles_skill() -> tuple[str, str]:
+    """``(prompt text, SHA-256 of SKILL.md)``: the first-principles gates, read and digested as ``githits_skill``
+    reads its file. The text has no placeholder: every call of a provider gets the same bytes."""
+    return _skill_file(FIRST_PRINCIPLES_PATH, FIRST_PRINCIPLES_NAME, "--first-principles")
 
 
 def launcher_text(python: str, entry: Path) -> str:
@@ -727,7 +749,8 @@ class ClaudeCodeProvider(RepairProvider):
                  name: str = "claude-code", revision: str = "1", timeout: int = 1800, max_calls: int | None = None,
                  guard_max_lines: int | None = None, guard_max_chars: int | None = None,
                  allow_code_tools_with_mcp: bool = False, githits: bool = False, arm: str = "b",
-                 thread_label: str | None = None, allow_unscreened_bare: bool = False):
+                 thread_label: str | None = None, allow_unscreened_bare: bool = False,
+                 first_principles: bool = False):
         lane = lane or ("api" if bare else "subscription_local")
         if lane not in LANES:
             raise Rejected("invalid_provider", "lane must be one of " + ", ".join(LANES))
@@ -762,6 +785,8 @@ class ClaudeCodeProvider(RepairProvider):
             raise Rejected("invalid_provider", f"{HOOKED} runs on {API_KEY_ENV} from the operator's environment "
                                                "(its config directory is empty: no login, no apiKeyHelper); set it")
         self.githits, self.arm, self.thread_label = bool(githits), arm, thread_label
+        # (text, SHA-256) of skills/first-principles/SKILL.md, read once: every call of this provider gets these bytes
+        self.first_principles: tuple[str, str] | None = first_principles_skill() if first_principles else None
         self.skill: tuple[str, str] | None = None
         if self.githits:
             risky = code_tools(tools)
@@ -854,11 +879,15 @@ class ClaudeCodeProvider(RepairProvider):
         """The argv of a call; ``settings`` is the query guard's temporary settings file (``--settings``). Two
         providers that differ only in ``mcp_config`` differ only in the last two items. With the GitHits
         ``launcher`` (``githits=True``) three items differ: ``--tools`` gains ``Bash``, ``--allowedTools`` gains
-        ``Bash(<launcher>:*)``, and the appended system prompt gains the skill after the harness note."""
+        ``Bash(<launcher>:*)``, and the appended system prompt gains the skill after the harness note. With
+        ``first_principles=True`` one item differs: the appended system prompt gains that skill's text after the
+        harness note, before the GitHits skill when both are on."""
         tools, note = list(self.allowed_tools), HARNESS_NOTE
+        if self.first_principles is not None:
+            note += "\n\n" + self.first_principles[0]
         if launcher is not None:
             tools.append(f"Bash({launcher}:*)")
-            note = HARNESS_NOTE + "\n\n" + self.skill_prompt(launcher)
+            note += "\n\n" + self.skill_prompt(launcher)
         argv = [*self.argv, "-p"] + (["--bare"] if self.bare else [])
         if self.lane == HOOKED:
             argv.append("--disable-slash-commands")  # no skill or command loads, whatever the machine holds
@@ -1075,6 +1104,8 @@ class ClaudeCodeProvider(RepairProvider):
                   "guard": {**self.guard, "policy_digest": hook_env[query_guard.POLICY_DIGEST_ENV],
                             **({"allow_code_tools_with_mcp": True} if self.allow_code_tools_with_mcp else {}),
                             **({"allow_unscreened_bare": True} if self.allow_unscreened_bare else {})}}
+        if self.first_principles is not None:
+            signal["harness"]["first_principles"] = {"path": FIRST_PRINCIPLES_NAME, "sha256": self.first_principles[1]}
         if githits_signal is not None:
             signal["harness"]["skill"] = {"path": SKILL_NAME, "sha256": self.skill[1]}
             signal["githits"] = githits_signal
