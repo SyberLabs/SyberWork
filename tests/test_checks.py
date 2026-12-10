@@ -940,9 +940,12 @@ class FailureNamesReader(unittest.TestCase):
         ]
         for line in accepted:
             self.assertEqual(runner.failure_names(preface(line)), [line], repr(line))
+        # The TAP lines refused here go on past the directive's word. A name that ends with the word is read (as
+        # ``not ok 1 - a # TODO`` is in ``test_only_lines_the_collector_can_write_are_read``): the byte after the word
+        # may have been past the 1,024 bytes the collector kept, and then the name alone cannot say.
         refused = {
-            "not ok 1 - an escaped backslash \\\\# TODO": "a ``#`` after an escaped backslash is a directive",
-            "not ok 1 - \\# TODO then # TODO": "a real directive after an escaped one",
+            "not ok 1 - an escaped backslash \\\\# TODO later": "a ``#`` after an escaped backslash is a directive",
+            "not ok 1 - \\# TODO then # TODO later": "a real directive after an escaped one",
             "\\x1b[31mFAILED\\x1b[0m (failures=1)": "unittest's summary line, coloured",
             "\\x1b[31mFAILED\\x1b[0m  t.py::x": "two spaces once the colours are removed",
             "\\x1b[31mFAILED": "no name after the word",
