@@ -29,6 +29,7 @@ that declares none leaves it absent, so ``syberlabs.metrics`` reports the lookup
 
 from __future__ import annotations
 
+import builtins
 import contextvars
 import json
 import os
@@ -41,6 +42,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from syberlabs.errors import Rejected
 from syberlabs.search import SearchSpace
@@ -224,6 +226,123 @@ def feed_stdin(proc: subprocess.Popen, data: bytes) -> threading.Thread:
     thread = threading.Thread(target=write, daemon=True, name="syberlabs-provider-stdin")
     thread.start()
     return thread
+
+
+# Why a search failed, for the person who reads a line about it. The line is written only from values the host
+# makes: the exit code, an integer API status, and values of fields whose values the Claude Agent SDK gives as fixed
+# lists. They travel on the refusal as a ``FailureReason`` (its ``failure_reason`` attribute), beside its detail and
+# apart from it. Nothing here reads a refusal's detail, stderr or any other text a provider wrote; the detail is
+# composed and printed elsewhere exactly as before. The Build Thread keeps and returns only the line, and
+# ``syberlabs propose`` prints it.
+FAILURE_DETAIL_CHARS = 300  # the most ``failure_words`` says about a failure
+# Written for a value that is not on the list of its field.
+OTHER = "other"
+# What the host says it saw of a failed Claude Code run (``claude_code.host_word``): that there was no result event;
+# the result's subtype when it is one the Agent SDK defines (``SDKResultSuccess.subtype`` and
+# ``SDKResultError.subtype``, ``sdk.d.ts`` of ``@anthropic-ai/claude-agent-sdk`` 0.3.316, lines 6027 and 5960);
+# ``success with is_error``; or ``subtype other``.
+HOST_WORDS = ("no result event", "success with is_error", "success", "error_during_execution", "error_max_turns",
+              "error_max_budget_usd", "error_max_structured_output_retries", "subtype " + OTHER)
+# Fields of Claude Code's ``stream-json`` events whose values that ``sdk.d.ts`` gives as a fixed list: the label the
+# line writes before a value, and the list, in the order the line writes them. A value is written as its list
+# spells it, and anything else (another string, a number, a list) as ``other`` (``field_word``).
+FIELDS = (
+    # ``SDKAssistantMessage.error`` (line 3718), type ``SDKAssistantMessageError`` (line 3800): why an API call
+    # failed, on the assistant message Claude Code writes for that failure.
+    ("API error", ("authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
+                   "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error",
+                   "unknown", "max_output_tokens", "cloud_credential_error")),
+    # ``terminal_reason`` of a result (lines 6007 and 6122), type ``TerminalReason`` (line 10151).
+    ("terminal reason", ("blocking_limit", "rapid_refill_breaker", "prompt_too_long", "image_error", "model_error",
+                         "api_error", "malformed_tool_use_exhausted", "aborted_streaming", "aborted_tools",
+                         "stop_hook_prevented", "hook_stopped", "tool_deferred", "max_turns", "background_requested",
+                         "completed", "budget_exhausted", "structured_output_retry_exhausted",
+                         "tool_deferred_unavailable", "turn_setup_failed")),
+    # ``SDKResultError.startup_failure_reason`` (line 5991), type ``SDKStartupFailureReason`` (line 6213).
+    ("startup failure", ("org_pin_api_key_conflict", "provider_not_allowed", "org_verify_failed", "org_pin_mismatch",
+                         "managed_settings_invalid", "remote_settings_required_unavailable", "gateway_signin_required",
+                         "gateway_access_denied", "proxy_invalid", "temp_dir_unusable", "cwd_unavailable",
+                         "shell_tool_missing", "session_held_by_background", "worktree_resume_refused",
+                         "worktree_unverified", "cli_version_too_old", "bypass_root", "org_config_required_unavailable",
+                         "org_config_refused", "sandbox_required_unavailable")),
+    # ``SDKRateLimitEvent.rate_limit_info`` (line 5923), type ``SDKRateLimitInfo`` (lines 5931 to 5951): its
+    # ``status``, ``rateLimitType``, ``overageDisabledReason``, ``limitScope`` ("which spend limit blocked the
+    # request") and ``errorCode``. The host takes these only from an event whose status is ``rejected``.
+    ("rate limit", ("allowed", "allowed_warning", "rejected")),
+    ("rate limit type", ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included",
+                         "overage")),
+    ("overage disabled", ("overage_not_provisioned", "org_level_disabled", "org_level_disabled_until", "out_of_credits",
+                          "seat_tier_level_disabled", "member_level_disabled", "seat_tier_zero_credit_limit",
+                          "group_zero_credit_limit", "member_zero_credit_limit", "org_service_level_disabled",
+                          "no_limits_configured", "fetch_error", "unknown")),
+    ("spend limit", ("service", "channel", "group_pool")),
+    ("rate limit error", ("credits_required",)),
+)
+# Python's own exception classes (the ``builtins`` module): all the line says of an exception that is not a refusal.
+# A class of any other module is ``exception other``, whatever its name.
+BUILTIN_EXCEPTIONS = tuple(sorted(name for name, value in vars(builtins).items()
+                                  if isinstance(value, type) and issubclass(value, BaseException)))
+
+
+class FailureReason(NamedTuple):
+    """Why a provider run failed, as the host saw it, in structured values only: the exit code, one of
+    ``HOST_WORDS``, the API status, and ``(label, word)`` pairs of ``FIELDS`` whose words come from ``field_word``.
+    A provider sets it on the refusal it raises, as ``failure_reason``; ``failure_words`` checks every part again."""
+    exit: int | None = None
+    host: str | None = None
+    status: int | None = None
+    fields: tuple = ()
+
+
+def field_word(label: str, value) -> str:
+    """``value`` as the list of the field ``label`` in ``FIELDS`` spells it, or ``other`` when it is not on that
+    list. Never the value as it came, otherwise."""
+    values = dict(FIELDS)[label]
+    return values[values.index(value)] if isinstance(value, str) and value in values else OTHER
+
+
+def exception_word(exc: BaseException) -> str:
+    """What the line says of an exception that is not a refusal: ``exception`` and the name of its class when that
+    class is one of Python's own (``BUILTIN_EXCEPTIONS``), else ``exception other``. Its message is not read."""
+    name = type(exc).__name__
+    return "exception " + (name if name in BUILTIN_EXCEPTIONS and getattr(builtins, name) is type(exc) else OTHER)
+
+
+def _constant(value, words: tuple) -> str | None:
+    """The element of ``words`` that ``value`` equals, or ``None``: what is written is always the constant."""
+    return words[words.index(value)] if isinstance(value, str) and value in words else None
+
+
+def failure_words(exc: BaseException, limit: int = FAILURE_DETAIL_CHARS) -> str:
+    """Why a search ended in error, as one line of at most ``limit`` characters that holds nothing a provider wrote.
+
+    Of a refusal, only its ``failure_reason`` is read, and only when it is a ``FailureReason``: ``exit`` and the exit
+    code; then its host word when it is one of ``HOST_WORDS``; then ``API status`` and the status when it is an
+    integer from 0 to 999; then, in the order of ``FIELDS``, each label with its word when the word is on the field's
+    list or is ``other``. Any other part is left out. A refusal without one says nothing (``""``). Of any other
+    exception, ``exception_word``. The refusal's detail and an exception's message are never read, so the line is the
+    same whatever text they hold. Every word written is a constant of this file and every number an ``int``. A line
+    too long for ``limit`` loses its last parts first, then everything.
+    """
+    if not isinstance(exc, Rejected):
+        word = exception_word(exc)
+        return word if len(word) <= limit else ""
+    reason = getattr(exc, "failure_reason", None)
+    if not isinstance(reason, FailureReason) or type(reason.exit) is not int or not -10 ** 10 < reason.exit < 10 ** 10:
+        return ""
+    host = _constant(reason.host, HOST_WORDS)
+    parts = [host] if host else []
+    if type(reason.status) is int and 0 <= reason.status <= 999:
+        parts.append(f"API status {reason.status}")
+    given = dict(pair for pair in reason.fields if isinstance(pair, tuple) and len(pair) == 2) \
+        if isinstance(reason.fields, tuple) else {}
+    for label, values in FIELDS:
+        word = _constant(given.get(label), values + (OTHER,))
+        parts += [f"{label} {word}"] if word else []
+    while parts and len(f"exit {reason.exit}: " + "; ".join(parts)) > limit:
+        parts.pop()
+    said = f"exit {reason.exit}" + (": " + "; ".join(parts) if parts else "")
+    return said if len(said) <= limit else ""
 
 
 def run_json(argv: Sequence[str], payload: dict, *, timeout: int, cwd: str | Path | None = None):
