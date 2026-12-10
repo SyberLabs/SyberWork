@@ -346,11 +346,8 @@ excluded as `arm_conflict` (the server "not connected in the treatment"), so not
 rule could not be read. `--server none` still turns these checks off; another `--server` name reads that MCP server
 only, never the launcher.
 
-`python examples/githits_ab.py` rehearses the whole pipeline on this route (its default, `--route api`; `--route
-mcp` is the route before it): seven items through both arms of the real provider with a stand-in `claude` and a
-loopback GitHits, item `LIB-4`'s treatment run without `--githits` and excluded. `tests/test_experiment_githits_api.py`
-runs both arms end to end through the provider, the query guard, the launcher and the client, labels and reports
-them with the CLI, and prints the paired result and the rule's verdict.
+`tests/test_experiment_githits_api.py` runs both arms end to end through the provider, the query guard, the launcher
+and the client, labels and reports them with the CLI, and prints the paired result and the rule's verdict.
 
 The report trusts the proposer's record. A search-protocol adapter writes its own `signal`, so it could declare a
 ledger it never had, as it could declare an MCP server; the check catches a misconfigured run, not a proposer that
