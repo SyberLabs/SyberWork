@@ -277,19 +277,49 @@ def _with_failures(tail: str, names: list[str], count: int) -> str:
     return preface + (tail[-room:] if room > 0 else "")
 
 
+# A TAP directive in a failure line as the record holds it. The collector looks for ``_TAP_DIRECTIVE_BYTES`` in the
+# raw line; once its control characters are written as ``\xNN``, the only whitespace left between ``#`` and the word
+# is space and tab, and an escape starts with ``\``, which is not a word byte, as the control character was not.
+_TAP_DIRECTIVE_TEXT = re.compile(r"#[ \t]*(?:todo|skip)(?=[^A-Za-z0-9_])", re.I | re.A)
+# Decoding with ``errors="replace"`` never yields a surrogate code point; a record's JSON can still hold one.
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _writable_name(name: str) -> bool:
+    """Whether the collector could have written ``name`` as a failure line of a preface.
+
+    ``_Failures._end_line`` keeps a line only when it starts as one of the runner patterns say (``not ok`` at a word
+    boundary; ``FAILED`` or ``ERROR``, a space and neither whitespace nor ``(``; ``FAIL:`` or ``ERROR:``, a space and
+    no whitespace), and a TAP line only when it has no ``# TODO`` or ``# SKIP`` directive. It strips the line, so the
+    name neither starts nor ends with whitespace; ``escape_controls`` leaves no control character but tab; the decode
+    leaves no surrogate; ``_cut_name`` leaves at most ``MAX_FAILURE_CHARS`` characters. A directive is looked for only
+    where the character after its word is in the name and was not added by the cut: the collector may have kept the
+    line's first 1,024 bytes only, or the cut may have dropped that character, and then the name alone cannot say."""
+    if not name or len(name) > MAX_FAILURE_CHARS or name != name.strip():
+        return False
+    if _CONTROL.search(name) or _SURROGATE.search(name):
+        return False
+    if _TAP_FAILURE.match(name):
+        cut = len(name) == MAX_FAILURE_CHARS and name.endswith("...")
+        return not _TAP_DIRECTIVE_TEXT.search(name[:MAX_FAILURE_CHARS - 3] if cut else name)
+    return bool(_PYTEST_FAILURE.match(name) or _UNITTEST_FAILURE.match(name))
+
+
 def failure_names(tail: str) -> list[str]:
     """The lines of a recorded tail's ``failures:`` preface: the failure lines, then ``... and N more`` when
     some were left out. ``[]`` for a tail without one, and for a tail whose preface ``_with_failures`` could not
-    have written.
+    have written from what ``_Failures`` collects.
 
     A failed check whose output matched no failure line keeps its raw tail, as every record made before the preface
     existed does, and that output can start with ``failures:``. So the preface is checked against what the writer
-    produces before any line of it is used: ``failures:`` first; then at most ``MAX_FAILURES`` lines, each non-empty
-    and at most ``MAX_FAILURE_CHARS`` characters, that take at most ``MAX_FAILURE_LIST_CHARS`` characters with their
-    newlines, and of which none but the last starts with ``... and ``; then, optionally, exactly ``... and N more``
-    with N from 1 to ``MAX_FAILURE_COUNT``; then the first ``--- output tail ---`` line. Any difference gives ``[]``.
-    Each failure line returned has its control characters escaped (``escape_controls``, the writer's rule) and is cut
-    to ``MAX_FAILURE_CHARS``, whatever the record holds."""
+    produces before any line of it is used: ``failures:`` first; then from 1 to ``MAX_FAILURES`` lines, each one the
+    collector could have written (``_writable_name``), that take at most ``MAX_FAILURE_LIST_CHARS`` characters with
+    their newlines; then, optionally, exactly ``... and N more`` with N from 1 to ``MAX_FAILURE_COUNT``; then the
+    first ``--- output tail ---`` line. The writer always lists the first collected line, since one line of at most
+    ``MAX_FAILURE_CHARS`` fits, so a preface with a count and no line is refused. It leaves a collected line out only
+    when ``MAX_FAILURES`` are listed or the next one does not fit, so a count after fewer lines is refused when a line
+    of ``MAX_FAILURE_CHARS`` would still have fitted. Any difference gives ``[]``. A raw tail that imitates writer
+    output exactly is still read: the record format cannot tell the two apart."""
     if not tail.startswith("failures:\n") or "\n--- output tail ---\n" not in tail:
         return []
     lines = tail[len("failures:\n"):tail.index("\n--- output tail ---\n")].split("\n")
@@ -299,10 +329,14 @@ def failure_names(tail: str) -> list[str]:
         if int(counted.group(1)) > MAX_FAILURE_COUNT:
             return []
         names, more = lines[:-1], [lines[-1]]
-    if (len(names) > MAX_FAILURES or sum(len(name) + 1 for name in names) > MAX_FAILURE_LIST_CHARS
-            or any(not name or len(name) > MAX_FAILURE_CHARS or name.startswith("... and ") for name in names)):
+    used = sum(len(name) + 1 for name in names)
+    if not names or len(names) > MAX_FAILURES or used > MAX_FAILURE_LIST_CHARS:
         return []
-    return [_cut_name(escape_controls(name)) for name in names] + more
+    if more and len(names) < MAX_FAILURES and used + MAX_FAILURE_CHARS + 1 <= MAX_FAILURE_LIST_CHARS:
+        return []
+    if not all(_writable_name(name) for name in names):
+        return []
+    return names + more
 
 
 def _environment(home: Path, candidate: str, base: str | None = None) -> dict:

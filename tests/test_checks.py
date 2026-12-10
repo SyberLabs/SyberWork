@@ -11,6 +11,8 @@ import hashlib
 import io
 import json
 import os
+import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -613,14 +615,18 @@ class Console(Fixture):
         return {"argv": [PY, "-c", f"import sys; sys.stdout.buffer.write({data!r}); sys.exit(1)"]}
 
     def test_propose_does_not_replay_a_raw_preface_shaped_tail(self):
-        """Through ``syberlabs propose``: one failed candidate whose checks printed no line the collector counts, so
-        the host kept their raw tails, as it did for every record before the preface existed.
+        """Through ``syberlabs propose``: one failed candidate. Three of its checks printed no line the collector
+        counts, so the host kept their raw tails, as it did for every record before the preface existed; the fourth
+        printed a real failure line.
 
         - ``a_raw`` printed a preface-shaped text with terminal escapes, a carriage return, a 300-character line and
           ``... and 999999999999 more``. The writer could not have written it, so it names nothing.
-        - ``b_escaped`` printed a preface of the writer's shape that holds raw control characters. Its line is shown
-          with them written as ``\\xNN``, and its count as recorded.
+        - ``b_escaped`` printed a preface of the writer's shape and bounds whose line holds raw control characters
+          and is no failure line, and a count. The collector writes neither (round 7), so it names nothing; until
+          round 7 its line was shown escaped, with its count.
         - ``c_legacy`` printed a plain failing tail with no preface. It names nothing.
+        - ``d_genuine`` printed a TAP ``not ok`` line with the same control characters. The collector named it in a
+          preface it wrote, and its line is shown with them written as ``\\xNN``.
 
         The final block, from the candidate's header to the end, stays within the 800 characters Syber quotes."""
         raw = (b"failures:\n"
@@ -629,24 +635,34 @@ class Console(Fixture):
                b"... and 999999999999 more\n"
                b"--- output tail ---\n"
                b"raw end\n")
+        # A unittest ``FAIL:`` line counts only right after a line of '=', so the collector skips this one.
         escaped = (b"failures:\n"
-                   b"bad \x1b[31mred\xc2\x9b2J name\n"
-                   b"... and 3 more\n"
+                   b"FAIL: bad \x1b[31mred\xc2\x9b2J name\n"
                    b"--- output tail ---\n"
                    b"end\n")
         legacy = b"npm ERR! \x1b[31mmissing script: test\x1b[0m\n"
+        genuine = b"not ok 1 - \x1b[31mred\xc2\x9b2J name\n# fail 1\n"
+        count_only = b"failures:\n... and 3 more\n--- output tail ---\nend\n"
         self.commit()
         contract = self.contract({"a_raw": self.writes(raw), "b_escaped": self.writes(escaped),
-                                  "c_legacy": self.writes(legacy)})
+                                  "c_legacy": self.writes(legacy), "d_genuine": self.writes(genuine),
+                                  "e_count": self.writes(count_only)})
         kit = self.kit(contract)
         thread = kit.start("Touch the README", contract="repo-change.v1")
         thread.propose(changes={"README.md": "# fixture\n\nedit\n"})
         verdict = thread.check("c1")
         kit.close()
         self.assertEqual([(r.name, r.state) for r in verdict.checks],
-                         [("a_raw", "failed"), ("b_escaped", "failed"), ("c_legacy", "failed")])
+                         [("a_raw", "failed"), ("b_escaped", "failed"), ("c_legacy", "failed"),
+                          ("d_genuine", "failed"), ("e_count", "failed")])
         self.assertTrue(verdict.checks[0].output_tail.startswith("failures:\nevil \x1b]0;pwned"),
                         "the host kept a_raw's raw tail: no line of it is a failure line")
+        self.assertTrue(verdict.checks[1].output_tail.startswith("failures:\nFAIL: bad \x1b[31m"),
+                        "the host kept b_escaped's raw tail, raw control characters and all")
+        self.assertTrue(verdict.checks[3].output_tail.startswith("failures:\nnot ok 1 - \\x1b[31mred\\x9b2J name\n"
+                                                                 "--- output tail ---\n"),
+                        "the collector wrote d_genuine's preface, its line escaped")
+        self.assertEqual(verdict.checks[4].output_tail, count_only.decode(), "the host kept e_count's raw tail")
         (self.root / "README.md").write_text("# fixture\n\nanother edit\n")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -654,22 +670,23 @@ class Console(Fixture):
                         "--thread", thread.id, "propose", "--from-worktree"])
         shown = out.getvalue()
         self.assertEqual(code, 0, shown)
-        final = shown[shown.index("\nc1: a_raw, b_escaped, c_legacy\n") + 1:]
-        self.assertEqual(final, "c1: a_raw, b_escaped, c_legacy\n"
-                                "  b_escaped: bad \\x1b[31mred\\x9b2J name\n"
-                                "  ... and 3 more\n")
+        final = shown[shown.index("\nc1: a_raw, b_escaped, c_legacy, d_genuine, e_count\n") + 1:]
+        self.assertEqual(final, "c1: a_raw, b_escaped, c_legacy, d_genuine, e_count\n"
+                                "  d_genuine: not ok 1 - \\x1b[31mred\\x9b2J name\n")
         self.assertLessEqual(len(final), 800)
         self.assertIn(final.strip(), shown.strip()[-800:], "Syber's quote holds the whole final block")
         block = shown[shown.index(cli_module.PROPOSE_FAILURES_HEADING):]
         self.assertFalse([c for c in block if (ord(c) < 32 and c not in "\t\n") or 0x7f <= ord(c) <= 0x9f], repr(block))
-        for absent in ("evil", "pwned", "LLLL", "999999999999", "raw end", "npm ERR!", "a_raw:", "c_legacy:"):
+        for absent in ("evil", "pwned", "LLLL", "999999999999", "raw end", "npm ERR!", "a_raw:", "c_legacy:",
+                       "b_escaped:", "FAIL: bad", "e_count:", "... and 3 more"):
             self.assertNotIn(absent, block)
 
 
 class FailureNamesReader(unittest.TestCase):
     def test_failure_names_reads_the_preface_and_is_bounded_whatever_the_tail_holds(self):
-        tail = runner._with_failures("x" * 5000, ["not ok 1 - a", "FAILED t.py::b"], 3)
-        self.assertEqual(runner.failure_names(tail), ["not ok 1 - a", "FAILED t.py::b", "... and 1 more"])
+        names = ["not ok 1 - a", "FAILED t.py::b"] + [f"not ok {n} - c" for n in range(3, runner.MAX_FAILURES + 1)]
+        tail = runner._with_failures("x" * 5000, names, runner.MAX_FAILURES + 1)
+        self.assertEqual(runner.failure_names(tail), names + ["... and 1 more"])
         self.assertEqual(runner.failure_names("plain tail\nnot ok 1 - x\n"), [])
         self.assertEqual(runner.failure_names("failures:\nno marker after it"), [])
         # A preface the writer could not have written (50 lines of 900 characters) names nothing; until round 6 its
@@ -684,46 +701,164 @@ class FailureNamesReader(unittest.TestCase):
         def preface(*lines):
             return "failures:\n" + "\n".join(lines) + "\n--- output tail ---\nthe real tail\n"
 
-        width = "n" * runner.MAX_FAILURE_CHARS
+        # Round 7: every line here is one the collector can write, so only the bound under test refuses a preface.
+        width = "not ok 1 - " + "n" * (runner.MAX_FAILURE_CHARS - len("not ok 1 - "))
+        short = "FAIL: t"
         self.assertEqual(runner.failure_names(preface(width)), [width], "a line of exactly 200 characters is read")
         self.assertEqual(runner.failure_names(preface(width + "n")), [], "a line of 201 characters is not")
         self.assertEqual(runner.failure_names(preface(*[width] * 5)), [width] * 5, "5 x 201 = 1,005 characters fit")
         self.assertEqual(runner.failure_names(preface(*[width] * 6)), [], "6 x 201 = 1,206 characters do not")
-        self.assertEqual(runner.failure_names(preface(*["n"] * runner.MAX_FAILURES)), ["n"] * runner.MAX_FAILURES)
-        self.assertEqual(runner.failure_names(preface(*["n"] * (runner.MAX_FAILURES + 1))), [], "21 lines")
+        self.assertEqual(runner.failure_names(preface(*[short] * runner.MAX_FAILURES)), [short] * runner.MAX_FAILURES)
+        self.assertEqual(runner.failure_names(preface(*[short] * (runner.MAX_FAILURES + 1))), [], "21 lines")
         self.assertEqual(runner.failure_names(preface("not ok 1 - a", "", "not ok 2 - b")), [], "an empty line")
         self.assertEqual(runner.failure_names(preface()), [], "no line at all")
-        self.assertEqual(runner.failure_names(preface("... and 3 more")), ["... and 3 more"])
-        self.assertEqual(runner.failure_names(preface("not ok 1 - a", "... and 999999999 more")),
-                         ["not ok 1 - a", "... and 999999999 more"], "the largest count that is read")
+        self.assertEqual(runner.failure_names(preface(*[width] * 5, "... and 999999999 more")),
+                         [width] * 5 + ["... and 999999999 more"], "the largest count that is read")
         for count in ("999999999999", "1000000000", "0", "01", "-1", "3 ", " 3", "٣", "3\x1b[2J"):
-            self.assertEqual(runner.failure_names(preface("not ok 1 - a", f"... and {count} more")), [], repr(count))
+            self.assertEqual(runner.failure_names(preface(*[width] * 5, f"... and {count} more")), [], repr(count))
         self.assertEqual(runner.failure_names(preface("... and 2 more", "not ok 1 - a")), [],
                          "the count line is only ever the last line")
-        self.assertEqual(runner.failure_names(preface("not ok 1 - a", "... and 1 more", "... and 1 more")), [])
+        self.assertEqual(runner.failure_names(preface(*[width] * 5, "... and 1 more", "... and 1 more")), [])
         # A raw tail with no preface, as records made before the preface have it, names nothing, whatever it holds.
         self.assertEqual(runner.failure_names("not ok 1 - \x1b[31mred\nFAILED t.py::x\n... and 5 more\n"), [])
 
-    def test_names_are_escaped_when_read_whatever_the_record_holds(self):
-        """A preface of the writer's shape that holds raw control characters (the writer escapes them, a raw tail need
-        not) is read with every control character but tab written as ``\\xNN`` and cut to 200 characters after."""
+    def test_a_preface_with_raw_control_characters_names_nothing(self):
+        """A preface of the writer's shape whose lines hold raw control characters. The writer escapes every control
+        character but tab, so it did not write this, and since round 7 it names nothing (until then it was read with
+        them escaped). The same lines as the writer records them are read, and written back, unchanged."""
         tail = ("failures:\nnot ok 1 - \x1b[31mred\x1b[0m\x9b2J\rcover\tafter a tab\n"
-                "not ok 2 - " + "\x07" * 150 + "\n"
-                "... and 4 more\n--- output tail ---\nthe real tail\n")
-        names = runner.failure_names(tail)
-        self.assertEqual(names[0], "not ok 1 - \\x1b[31mred\\x1b[0m\\x9b2J\\x0dcover\tafter a tab")
-        self.assertTrue(names[1].startswith("not ok 2 - \\x07\\x07") and names[1].endswith("..."), names[1])
-        self.assertEqual(len(names[1]), runner.MAX_FAILURE_CHARS)
-        self.assertEqual(names[2], "... and 4 more")
-        self.assertFalse([c for c in "".join(names) if ord(c) < 32 and c != "\t" or 0x7f <= ord(c) <= 0x9f], names)
-        self.assertEqual(runner.failure_names(runner._with_failures("x" * 5000, names[:2], 6)), names,
-                         "what is read is written back unchanged: escaping twice is escaping once")
+                "not ok 2 - " + "\x07" * 150 + "\n--- output tail ---\nthe real tail\n")
+        self.assertEqual(runner.failure_names(tail), [])
+        escaped = ["not ok 1 - \\x1b[31mred\\x1b[0m\\x9b2J\\x0dcover\tafter a tab",
+                   runner._cut_name(runner.escape_controls("not ok 2 - " + "\x07" * 150))]
+        self.assertTrue(escaped[1].startswith("not ok 2 - \\x07\\x07") and escaped[1].endswith("..."), escaped[1])
+        self.assertEqual(len(escaped[1]), runner.MAX_FAILURE_CHARS)
+        written = runner._with_failures("x" * 5000, escaped, 2)
+        self.assertEqual(runner.failure_names(written), escaped)
+        self.assertEqual(runner._with_failures("x" * 5000, runner.failure_names(written), 2), written,
+                         "what is read is written back unchanged")
+
+    def test_only_lines_the_collector_can_write_are_read(self):
+        """Round 7, finding 1 of the outside review at ``e0bdf67``: ``failure_names`` read any line within the size and
+        placement bounds, and a count with no line. It now reads a line only when ``_Failures`` could have collected
+        it and ``escape_controls`` and ``_cut_name`` written it, and a count only where ``_with_failures`` could have
+        written one. Every refused preface below was read at ``e0bdf67``."""
+        def preface(*lines):
+            return "failures:\n" + "\n".join(lines) + "\n--- output tail ---\nthe real tail\n"
+
+        def named(length):
+            return "not ok 1 - " + "n" * (length - len("not ok 1 - "))
+
+        width = named(runner.MAX_FAILURE_CHARS)
+        refused = {
+            "bad name": "no runner's failure line",
+            "n" * 20: "no runner's failure line",
+            "not ok 1 - \x1b[31mred": "a raw ESC: the writer escapes it",
+            "not ok 1 - a\rb": "a raw carriage return",
+            "not ok 1 - \x9b2J": "a raw C1 control",
+            "not ok 1 - \x7f": "a raw DEL",
+            "not ok 1 - \ud83d": "a lone surrogate: decoding with errors='replace' never makes one",
+            " not ok 1 - a": "leading whitespace: the collector strips the line",
+            "not ok 1 - a ": "trailing whitespace",
+            "not ok 1 - a\u00a0": "trailing Unicode whitespace",
+            "not okay 1": "``not ok`` ends at a word boundary",
+            "FAILED (failures=1)": "unittest's summary line, not a pytest failure",
+            "FAILED  t.py::x": "pytest's name follows one space",
+            "FAIL:t": "unittest's ``FAIL:`` is followed by a space",
+            "ERROR:  t": "and then by a name",
+            "not ok 1 - a # TODO later": "a TAP TODO is not a failure",
+            "not ok 1 - a #skip: no network": "nor a SKIP, with no space and a colon after it",
+            "not ok 1 - a\t# Todo\tx": "nor a TODO after a tab, in any case",
+            "not ok 1 - " + "w" * 179 + "# todo " + "...": "a directive the cut left whole, with the space after it",
+        }
+        for line, why in refused.items():
+            self.assertEqual(runner.failure_names(preface(line)), [], why)
+            self.assertEqual(runner.failure_names(preface("not ok 2 - fine", line)), [], why)
+        accepted = [
+            width,
+            "not ok 1 - \\x1b[31mred\\x9b2J\\x0dcover\tafter a tab",  # the writer's escapes, and a tab
+            "FAILED tests/test_x.py::test_y - AssertionError: 1 != 2",
+            "ERROR tests/test_x.py",
+            "FAIL: test_y (tests.test_x.T.test_y)",
+            "ERROR: test_z (tests.test_x.T.test_z)",
+            "not ok 1",
+            "not ok 2 - \U0001F600 caf\u00e9 \ufffd",
+            "not ok 1 - a # TODO",  # the byte after the word may be past the 1,024 the collector kept
+            "not ok 1 - a # todos",  # ``todos`` is no directive
+            "FAILED t.py::x # TODO y",  # a directive is a TAP rule only
+            "not ok 1 - " + "w" * 180 + "# todo" + "...",  # the cut dropped the byte after the word
+        ]
+        for line in accepted:
+            self.assertEqual(runner.failure_names(preface(line)), [line], repr(line))
+        self.assertEqual(runner.failure_names(preface("... and 3 more")), [],
+                         "a count and no line: the writer always lists the first line collected")
+        self.assertEqual(runner.failure_names(preface("not ok 1 - a", "... and 1 more")), [],
+                         "a count after one short line: the writer would have listed the next one")
+        self.assertEqual(runner.failure_names(preface(*[width] * 4, named(19), "... and 1 more")),
+                         [width] * 4 + [named(19), "... and 1 more"],
+                         "824 characters listed: a next line of 200 would not have fitted")
+        self.assertEqual(runner.failure_names(preface(*[width] * 4, named(18), "... and 1 more")), [],
+                         "823 characters listed: any next line would have fitted")
+        short = [f"FAIL: t{n}" for n in range(runner.MAX_FAILURES)]
+        self.assertEqual(runner.failure_names(preface(*short, "... and 7 more")), short + ["... and 7 more"],
+                         "twenty short lines and a count: the writer lists twenty at most")
+        self.assertEqual(runner.failure_names(preface(*short[:-1], "... and 7 more")), [], "nineteen short lines")
+        # the writer itself: the 824-character list ends in a count, the 823-character one takes the next line
+        self.assertEqual(runner._with_failures("the real tail\n", [*[width] * 4, named(19), width], 6),
+                         preface(*[width] * 4, named(19), "... and 1 more"))
+        self.assertEqual(runner._with_failures("the real tail\n", [*[width] * 4, named(18), width], 6),
+                         preface(*[width] * 4, named(18), width))
+
+    def test_whatever_the_collector_writes_is_read_back_line_for_line(self):
+        """The other half of round 7's finding 1: every preface the collector and the writer produce is read, line for
+        line, so the tighter reader refuses no real record. Fixed cases at the edges of ``_writable_name`` first, then
+        300 seeded random outputs fed in random chunk sizes."""
+        def written(data, step=4096):
+            failures = runner._Failures()
+            for at in range(0, len(data), step):
+                failures.feed(data[at:at + step])
+            failures.close()
+            return runner._with_failures("the real tail\n", failures.names, failures.count)
+
+        def listed(tail):
+            return tail.split("\n--- output tail ---\n", 1)[0].split("\n")[1:]
+
+        edge = (b" " * (runner.FAILURE_LINE_BYTES - len(b"not ok 1 # todo")) + b"not ok 1 # todo" + b"x" * 10 + b"\n"
+                + b"not ok 2 - " + b"w" * 180 + b"# todo" + b"x" * 50 + b"\n"
+                + b"not ok 3 - \x1b[31mred\xc2\x9b2J\rcover\tafter a tab \xf0\x9f\x98\x80 \xff\n"
+                + b"=" * 70 + b"\nFAIL: test_y (t.T.test_y)\x1b[0m\n"
+                + b"FAILED t.py::x # TODO y\r\n")
+        tail = written(edge)
+        self.assertEqual(listed(tail), ["not ok 1 # todo", "not ok 2 - " + "w" * 180 + "# todo...",
+                                        "not ok 3 - \\x1b[31mred\\x9b2J\\x0dcover\tafter a tab \U0001F600 \ufffd",
+                                        "FAIL: test_y (t.T.test_y)\\x1b[0m", "FAILED t.py::x # TODO y"])
+        self.assertEqual(runner.failure_names(tail), listed(tail))
+        rng = random.Random(7)
+        heads = ["not ok 1 - ", "not ok 22 ", "FAILED t.py::", "ERROR t.py - ", "FAIL: test_", "ERROR: test_",
+                 "ok 3 - ", "# fail 1", "not okay ", "FAILED (", ""]
+        pieces = ["a", "Z", "_", " ", "\t", "#", "# TODO", "# skip", "#todo", "todo", "\x1b[31m", "\r", "\x07",
+                  "\x9b", "\x85", "\u00a0", "\u2028", "\U0001F600", "\u00e9", "\ufffd", "\\x1b", "...",
+                  "w" * 150, " " * 300, "x" * 1100]
+        for case in range(300):
+            lines = []
+            for _ in range(rng.randrange(1, 30)):
+                if rng.random() < 0.1:
+                    lines.append("=" * 70)
+                lines.append(rng.choice(["", " ", "  "]) + rng.choice(heads)
+                             + "".join(rng.choice(pieces) for _ in range(rng.randrange(0, 12))))
+            data = "\n".join(lines).encode("utf-8")
+            if rng.random() < 0.2:
+                data += b"\xff\xc3"  # an invalid byte and a cut sequence
+            tail = written(data, rng.choice([3, 64, 1000, 4096]))
+            expected = [] if tail == "the real tail\n" else listed(tail)
+            self.assertEqual(runner.failure_names(tail), expected, (case, data[:300]))
 
     def test_the_omission_line_is_bounded_whatever_the_counts_add_up_to(self):
         """Each record states at most 999,999,999 more; the views add them up across checks, and the line they print
         stays at most ``OMITTED_CHARS`` characters."""
-        record = runner._with_failures("x" * 5000, ["not ok 1 - a"], 1_000_000_000)
-        self.assertEqual(runner.failure_names(record), ["not ok 1 - a", "... and 999999999 more"])
+        names = [f"not ok {n} - a" for n in range(runner.MAX_FAILURES)]
+        record = runner._with_failures("x" * 5000, names, runner.MAX_FAILURES + 999_999_999)
+        self.assertEqual(runner.failure_names(record), names + ["... and 999999999 more"])
         checks = [{"name": f"t{n}", "state": "failed", "output_tail": record} for n in range(3)]
         block = cli_module.check_failures_block(checks)
         self.assertEqual(block[-1], "... and 999999999+ more")
@@ -775,6 +910,68 @@ class FailureNamesReader(unittest.TestCase):
         self.assertIn("not ok 0 - cand12", "\n".join(block)[-800:])
         self.assertEqual(cli_module.failed_candidates_block(views + [self.view("c13", "passed", [])]), [])
         self.assertEqual(cli_module.failed_candidates_block([self.view("c1", "none", [])]), [])
+
+    @staticmethod
+    def utf16(text):
+        """``text.length`` in JavaScript: UTF-16 code units."""
+        return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+    @staticmethod
+    def js_quote(text):
+        """``text.trim().slice(-800)`` in JavaScript, as Syber's builder quotes ``propose``: the last 800 UTF-16 code
+        units, where the slice may leave half a surrogate pair at its start."""
+        return text.strip().encode("utf-16-le", "surrogatepass")[-1600:].decode("utf-16-le", "surrogatepass")
+
+    def test_cut_measures_utf16_code_units_and_keeps_surrogate_pairs_whole(self):
+        """Round 7, finding 2: ``_cut`` counted Python code points, but the 800 characters Syber quotes are UTF-16 code
+        units, and a character past U+FFFF takes two of them."""
+        smile = "\U0001F600"
+        cut = cli_module._cut
+        self.assertEqual(cut("a" * 8, 8), "a" * 8)
+        self.assertEqual(cut(smile * 4, 8), smile * 4, "four pairs are exactly eight units")
+        self.assertEqual(cut(smile * 5, 8), smile * 2 + "...", "five pairs are ten units; five are left for the text")
+        self.assertEqual(cut("a" + smile * 10, 8), "a" + smile * 2 + "...", "1 + 2 x 2 = 5 units, then the dots")
+        self.assertEqual(cut(smile * 10, 8), smile * 2 + "...", "a third pair would need units 5 and 6 of 5")
+        for limit in range(3, 40):
+            for text in (smile * 30, "a" + smile * 30, "ab" + smile * 30 + "a"):
+                shown = cut(text, limit)
+                self.assertLessEqual(self.utf16(shown), limit, (limit, text))
+                self.assertTrue(shown.endswith("...") and text.startswith(shown[:-3]), (limit, shown))
+                shown.encode("utf-16-le")  # strict: a split pair would leave a lone surrogate and raise
+
+    def test_the_last_candidate_survives_javascripts_800_units_with_emoji_failure_lines(self):
+        """Round 7, finding 2: five failure lines of characters past U+FFFF, and a header of them. Cut by code points
+        they took over 1,300 UTF-16 code units, and Syber's ``.slice(-800)`` lost the last candidate's header. Cut by
+        units, its block fits, and the quote, computed here and by Node where it is installed, holds all of it."""
+        smile, tube = "\U0001F600", "\U0001F9EA"
+        names = [runner._cut_name(f"not ok {i} - " + smile * 300) for i in range(runner.MAX_FAILURES)]
+        tail = runner._with_failures("x" * 5000, names, 30)
+        self.assertEqual(runner.failure_names(tail), names[:5] + ["... and 25 more"],
+                         "the record lists five lines of 200 characters, 386 UTF-16 code units each")
+        views = [self.view(f"c{n}", "failed", [{"name": "tests", "state": "failed", "output_tail": tail},
+                                               {"name": tube * 100, "state": "failed", "output_tail": ""}])
+                 for n in (1, 2, 3)]
+        block = cli_module.failed_candidates_block(views)
+        last = block[block.index(next(line for line in block if line.startswith("c3: "))):]
+        self.assertEqual(len(last), 1 + cli_module.PROPOSE_FAILURES + 1, last)
+        self.assertTrue(last[0].startswith("c3: tests, " + tube) and last[0].endswith("..."), last[0])
+        limits = ([cli_module.PROPOSE_HEAD_CHARS] + [cli_module.PROPOSE_LINE_CHARS] * cli_module.PROPOSE_FAILURES
+                  + [cli_module.OMITTED_CHARS])
+        for line, limit in zip(last, limits):
+            self.assertLessEqual(self.utf16(line), limit, line)
+        self.assertTrue(all(line.startswith("  tests: not ok ") for line in last[1:-1]), last)
+        self.assertEqual(last[-1], "  ... and 25 more")
+        self.assertLessEqual(self.utf16("\n".join(last)), 788)
+        printed = "\n".join(block) + "\n"  # what print() writes
+        quote = self.js_quote(printed)
+        self.assertIn("\n" + "\n".join(last), "\n" + quote, "the quote holds the last candidate's header and lines")
+        node = shutil.which("node")
+        if node:  # the real JavaScript slice, where Node is installed (GitHub's hosted runners have it)
+            script = ("const t = require('fs').readFileSync(0, 'utf8');"
+                      "process.stdout.write(JSON.stringify(t.trim().slice(-800)));")
+            done = subprocess.run([node, "-e", script], input=printed.encode("utf-8"), capture_output=True,
+                                  timeout=60, check=True)
+            self.assertEqual(json.loads(done.stdout.decode("utf-8")), quote)
 
     def test_the_propose_block_lists_no_hidden_check(self):
         """A SyberEval hidden check (``hidden.<name>``) is not named in the propose block, nor are its failure lines."""

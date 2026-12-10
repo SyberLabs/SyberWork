@@ -114,7 +114,9 @@ def _print_receipt(receipt) -> None:
 # CHECK_FAILURES lines in all, each at most checks.MAX_FAILURE_CHARS characters. ``propose``: the last
 # PROPOSE_CANDIDATES failed candidates, each a header of at most PROPOSE_HEAD_CHARS characters, at most
 # PROPOSE_FAILURES lines of at most PROPOSE_LINE_CHARS and an omission line of at most OMITTED_CHARS, so one
-# candidate's lines stay within 800 characters: 150 + 5 x 120 + 32, with six newlines, is 788.
+# candidate's lines stay within 800 characters: 150 + 5 x 120 + 32, with six newlines, is 788. Every limit here is in
+# UTF-16 code units (``_units``), the unit of the JavaScript ``.slice(-800)`` Syber's builder quotes with, so a line
+# of emoji or other characters past U+FFFF, two units each, cannot push the last candidate's header out of it.
 CHECK_FAILURES = MAX_FAILURES
 PROPOSE_CANDIDATES = 8
 PROPOSE_FAILURES = 5
@@ -132,8 +134,23 @@ PROPOSE_FAILURES_HEADING = "no candidate passed; failing checks and runner-repor
 _HIDDEN_PREFIX = "hidden."
 
 
+def _units(char: str) -> int:
+    """UTF-16 code units of one Python character: two past U+FFFF (a surrogate pair), else one."""
+    return 2 if ord(char) > 0xFFFF else 1
+
+
 def _cut(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit - 3] + "..."
+    """``text`` when it is at most ``limit`` UTF-16 code units long; else its longest start of at most ``limit - 3``
+    units and ``...``. The cut falls between Python characters, so it never splits a surrogate pair."""
+    if sum(_units(char) for char in text) <= limit:
+        return text
+    kept, used = [], 0
+    for char in text:
+        used += _units(char)
+        if used > limit - 3:
+            break
+        kept.append(char)
+    return "".join(kept) + "..."
 
 
 def _omitted(count: int, indent: str = "") -> str:
