@@ -13,6 +13,8 @@ license = {text = "Apache-2.0"}
 postgres = ["psycopg[binary]>=3.1"]
 # Development only: tests/test_properties.py skips itself when hypothesis is absent.
 test = ["hypothesis>=6"]
+# Development only: the versions CI lints with (.github/workflows/ci.yml, job lint).
+lint = ["ruff==0.16.9", "mypy==2.3.1"]
 
 [project.scripts]
 syberwork = "syberwork.cli:main"
@@ -24,3 +26,342 @@ packages = ["syberwork", "syberlabs", "syberlabs.eval", "syberlabs.factory"]
 [tool.setuptools.package-data]
 syberwork = ["static/*", "examples/*.json"]
 syberlabs = ["static/*"]
+
+# --- Lint: AI-agent maintainability sensors (see SIMPLIFY.md) -------------------------------------------------------
+# Thresholds follow the SyberLabs simplicity standard. Never raise a threshold to pass: refactor. Files that broke a
+# rule when it was adopted are listed in [tool.ruff.lint.per-file-ignores] (the ratchet). Remove an entry when its
+# file is fixed; never add one.
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["packages", "evals", "conformance/golden", "tests/fixtures"]
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = ["F", "E", "B", "SIM", "RET", "PIE", "UP", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702",
+          "ANN"]
+# Line length is style, not a maintainability sensor, and the repository adopts no formatter; import order (I) is
+# left out for the same reason: enforcing either would rewrite most files without removing a branch.
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
+
+[tool.ruff.lint.pylint]
+max-args = 4
+max-branches = 8
+max-returns = 4
+max-statements = 30
+max-nested-blocks = 3
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may relax size limits only, never types.
+"tests/**" = ["C901", "PLR0911", "PLR0912", "PLR0915", "PLR1702"]
+# Ratchet: legacy violations when the rules were adopted (2026-12-06). Entries may only be removed.
+"adapters/anthropic_adapter.py" = ["ANN001"]
+"benchmarks/run_bench.py" = ["ANN001", "ANN202", "C901", "E402", "PLR0915"]
+"benchmarks/run_scenarios.py" = ["ANN001", "ANN201", "B905", "C901", "PLR0912", "PLR0915", "PLR1702"]
+"benchmarks/scenarios/asserted_invoice.py" = ["ANN001", "ANN201", "ANN202"]
+"benchmarks/scenarios/flaky_bank.py" = ["ANN001", "PLR0915"]
+"benchmarks/scenarios/host.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "PLR0913"]
+"benchmarks/scenarios/lying_reconciler.py" = ["ANN001", "ANN201", "ANN202"]
+"benchmarks/scenarios/model_cannot_promote.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/model_skips_step.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/over_limit.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/probe.py" = ["ANN003", "ANN204"]
+"benchmarks/scenarios/registrar_cannot_evaluate.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/runner.py" = ["ANN001"]
+"benchmarks/scenarios/self_approval.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/stale_quote.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/tampered_chain.py" = ["ANN001", "ANN201"]
+"benchmarks/scenarios/unverified_revocation.py" = ["ANN001", "ANN201"]
+"benchmarks/simulated_model.py" = ["PLR0913"]
+"case_studies/enterprise_procurement.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0915", "PLR1702",
+    "RET502", "RET503"
+]
+"conformance/capture.py" = ["ANN002", "ANN202", "PLR0915"]
+"conformance/clean_install.py" = ["PLR0915"]
+"conformance/run.py" = ["E402"]
+"examples/attest_dispatch.py" = ["ANN401", "C901", "PIE810", "PLR0912", "PLR0913", "PLR0915", "UP022"]
+"examples/attest_receipt_observe.py" = ["ANN401", "C901", "PLR0912"]
+"examples/build_thread.py" = ["ANN001", "ANN201"]
+"examples/critic_rules.py" = [
+    "ANN001", "ANN202", "ANN204", "ANN205", "C901", "PLR0911", "PLR0912", "PLR0915", "PLR1702", "SIM114"
+]
+"examples/evolve.py" = ["ANN001", "ANN204"]
+"examples/githits-engineering-smoke/check.py" = ["ANN001", "ANN201", "C901", "PLR0912"]
+"examples/metric_source.py" = ["ANN001", "ANN002", "ANN202", "ANN204", "C901", "RET503"]
+"examples/reference_system.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "C901", "PLR0911", "RET503"]
+"scripts/admit_contract.py" = ["PLR0913"]
+"scripts/g2_bridge_quota_floor.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0915"
+]
+"scripts/g3_bridge_adversarial_pass.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0915"
+]
+"scripts/g4_positive_reconcile.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "C901", "PLR0912"]
+"scripts/g5_protected_text.py" = ["ANN001", "ANN204", "C901", "PLR0911", "PLR1702"]
+"scripts/g6_bridge_mapping_lint.py" = ["ANN001", "ANN202", "B905", "C901", "PLR0912", "PLR0915", "PLR1702"]
+"scripts/g8_existing_suite.py" = ["ANN001"]
+"scripts/githits_engineering_smoke.py" = ["ANN001", "ANN201", "PLR0911"]
+"scripts/pilot_dry_run.py" = [
+    "ANN001", "ANN201", "ANN202", "ANN204", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702",
+    "SIM105", "UP017", "UP035"
+]
+"scripts/run_shards.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN202", "ANN204", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PLR1702", "SIM105", "SIM115"
+]
+"spec/v1/check.py" = ["ANN001", "C901", "PLR0912", "PLR0915"]
+"spec/validate.py" = ["ANN001", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"]
+"syberlabs/__init__.py" = ["F822"]
+"syberlabs/admission.py" = ["ANN001", "ANN201", "ANN401", "PLR0911"]
+"syberlabs/bindings.py" = ["PLR1702"]
+"syberlabs/build.py" = [
+    "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PLR1702", "UP035", "UP037"
+]
+"syberlabs/builder.py" = ["ANN001", "C901", "PLR0912", "PLR0913", "PLR0915"]
+"syberlabs/canonical.py" = ["ANN401"]
+"syberlabs/certificate.py" = ["ANN001", "ANN204", "ANN401", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915"]
+"syberlabs/checks.py" = ["C901", "PLR0913", "PLR0915", "PLR1702"]
+"syberlabs/claude_code.py" = [
+    "ANN001", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "UP017", "UP037"
+]
+"syberlabs/cli.py" = ["C901", "PLR0911", "PLR0912", "PLR0915", "SIM105"]
+"syberlabs/contracts.py" = ["ANN001", "C901", "PLR0912"]
+"syberlabs/critic.py" = ["ANN001", "ANN204", "ANN401", "C901", "PLR0912", "PLR0915"]
+"syberlabs/dashboard.py" = ["ANN001", "C901"]
+"syberlabs/dsse.py" = ["C901", "PLR0911", "PLR0912", "UP035"]
+"syberlabs/economic.py" = ["ANN001", "ANN201", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM108"]
+"syberlabs/ed25519.py" = ["ANN204", "UP037"]
+"syberlabs/errors.py" = ["ANN204"]
+"syberlabs/eval/arms.py" = ["ANN001", "ANN201", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR1702", "UP035"]
+"syberlabs/eval/cli.py" = ["ANN001", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"syberlabs/eval/gate.py" = ["ANN001", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"]
+"syberlabs/eval/report.py" = ["ANN001", "C901", "PIE808", "PLR0912", "PLR0915", "PLR1702", "RET504"]
+"syberlabs/eval/runner.py" = [
+    "ANN001", "ANN003", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM105",
+    "SIM115", "UP035"
+]
+"syberlabs/eval/score.py" = ["ANN001", "PLR0913", "RET504"]
+"syberlabs/eval/spec.py" = ["ANN202", "ANN401", "C901", "PLR0912", "PLR0915", "UP017"]
+"syberlabs/eval/tasks.py" = ["ANN202", "ANN401", "C901", "PLR1702", "SIM105"]
+"syberlabs/evidence.py" = ["ANN001", "ANN201", "ANN202"]
+"syberlabs/evolution.py" = ["ANN001", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "SIM102"]
+"syberlabs/evolve.py" = [
+    "ANN001", "ANN003", "ANN202", "ANN204", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"
+]
+"syberlabs/exchange.py" = ["ANN001", "ANN204", "PLR0913"]
+"syberlabs/experiment.py" = ["ANN001", "B905", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM114", "UP035"]
+"syberlabs/factory/__init__.py" = ["F822"]
+"syberlabs/factory/attest.py" = ["ANN001", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702"]
+"syberlabs/factory/autonomy_cli.py" = ["ANN001", "ANN201", "ANN202", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"syberlabs/factory/cli.py" = ["ANN001", "C901", "PLR0911", "PLR0912", "PLR0915", "PLR1702"]
+"syberlabs/factory/featuremap.py" = [
+    "ANN001", "ANN202", "B905", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"
+]
+"syberlabs/factory/features.py" = ["ANN001", "B905", "C901", "PLR0912", "PLR0913", "PLR0915", "SIM114"]
+"syberlabs/factory/harness.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PLR1702", "UP037"
+]
+"syberlabs/factory/ledger.py" = ["ANN202", "ANN204", "C901", "PLR0912", "PLR0915", "PLR1702"]
+"syberlabs/factory/loop.py" = [
+    "ANN001", "ANN202", "ANN204", "C901", "F401", "F841", "PLR0912", "PLR0913", "PLR0915", "SIM102"
+]
+"syberlabs/factory/policy.py" = ["ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "UP035"]
+"syberlabs/factory/space.py" = ["ANN001", "ANN204", "B007", "C901", "PLR0912", "PLR0915", "PLR1702", "RET504"]
+"syberlabs/factory/spec.py" = [
+    "ANN001", "ANN003", "ANN204", "C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "RET504", "SIM114"
+]
+"syberlabs/githits.py" = [
+    "ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PLR1702", "SIM105", "SIM117", "UP017", "UP037"
+]
+"syberlabs/githits_cli_entry.py" = ["ANN001", "ANN202", "SIM105"]
+"syberlabs/githits_pace.py" = ["ANN001", "ANN202", "PLR1702"]
+"syberlabs/gitspace.py" = ["ANN001", "ANN003", "ANN201", "ANN204"]
+"syberlabs/inspector.py" = ["ANN001", "ANN002", "ANN202", "C901", "PLR0911", "PLR0912"]
+"syberlabs/interop.py" = ["UP035"]
+"syberlabs/jcs.py" = ["ANN401", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"syberlabs/journal.py" = ["ANN201", "ANN204", "SIM115"]
+"syberlabs/mappings.py" = ["PLR0911", "UP035"]
+"syberlabs/metrics.py" = ["B905", "C901", "PLR0911", "PLR0912", "PLR0913", "UP017"]
+"syberlabs/outcome.py" = ["ANN001", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"syberlabs/planner.py" = ["ANN204", "UP034", "UP035"]
+"syberlabs/providers.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "PLR0915"]
+"syberlabs/publish.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "C901", "PLR0912", "PLR0915", "RET503"]
+"syberlabs/query_guard.py" = [
+    "ANN001", "ANN202", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM105"
+]
+"syberlabs/refusals.py" = ["UP017"]
+"syberlabs/retention.py" = ["PLR0911"]
+"syberlabs/retrieval.py" = ["C901", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "SIM905"]
+"syberlabs/search.py" = ["PLR0913", "UP037"]
+"syberlabs/session.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PLR1702", "UP035"
+]
+"syberlabs/settle.py" = ["ANN001", "ANN202", "C901", "PLR0912", "PLR0915", "SIM108", "UP035"]
+"syberlabs/targets.py" = ["ANN001", "ANN002", "ANN003", "ANN202", "ANN204"]
+"syberlabs/tlog.py" = ["ANN001", "ANN204", "C901", "PLR0911", "PLR0913", "PLR1702", "SIM105", "UP035", "UP037"]
+"syberlabs/values.py" = ["ANN401"]
+"syberlabs/witness.py" = ["ANN001", "ANN204", "SIM105"]
+"syberwork/backup.py" = ["ANN001", "C901", "PLR1702", "SIM105"]
+"syberwork/builder_http.py" = ["ANN001", "ANN201", "C901", "PLR0911", "PLR0912", "PLR0913"]
+"syberwork/builder_rows.py" = ["ANN001", "ANN202", "C901", "PLR0911", "PLR0912", "PLR0913"]
+"syberwork/certificates.py" = ["ANN001", "ANN202", "ANN204", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR1702"]
+"syberwork/cli.py" = ["ANN001", "ANN201", "ANN202", "C901", "PLR0912", "PLR0915"]
+"syberwork/coordination.py" = ["ANN001", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "RET504"]
+"syberwork/core.py" = [
+    "ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "ANN205", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913",
+    "PLR0915", "PLR1702", "RET504", "SIM102", "SIM105"
+]
+"syberwork/server.py" = [
+    "ANN001", "ANN201", "ANN202", "ANN204", "ANN401", "C901", "PLR0911", "PLR0912", "PLR0913", "UP017"
+]
+"syberwork/storage.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "C901", "PLR0912", "PLR0913", "SIM105"]
+"syberwork/trace.py" = ["ANN204", "SIM117"]
+"syberwork/worker.py" = ["ANN001"]
+"tests/builder_fixtures.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202"]
+"tests/simulation/campaigns.py" = ["ANN001", "ANN202", "PLR0913"]
+"tests/simulation/cell.py" = ["ANN001", "ANN201", "ANN204"]
+"tests/simulation/peer.py" = ["ANN001", "ANN002", "ANN202", "ANN204", "SIM105"]
+"tests/test_access_review.py" = ["ANN201"]
+"tests/test_admission.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "PLR0913"]
+"tests/test_agent_ts.py" = ["ANN201"]
+"tests/test_app_candidates.py" = ["ANN001", "ANN201"]
+"tests/test_attest_receipt_observe_example.py" = ["ANN201"]
+"tests/test_attest_reconcile_map.py" = ["ANN201"]
+"tests/test_bridge_destination_ack.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "B023", "UP031"]
+"tests/test_bridge_record_id.py" = ["ANN001", "ANN201"]
+"tests/test_bridge_redteam.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "ANN204", "RET503", "SIM117"]
+"tests/test_bridge_redteam_ds_sim_sch_cost.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "RET502", "RET503"
+]
+"tests/test_bridge_redteam_floors.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "ANN204", "RET503"]
+"tests/test_bridge_redteam_pi_ab.py" = ["ANN001", "ANN201", "ANN202", "ANN204"]
+"tests/test_build_thread.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "B007", "B023"]
+"tests/test_builder_domain.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_builder_http.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_builder_migration.py" = ["ANN201"]
+"tests/test_builder_store.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_cell.py" = ["ANN201", "ANN202", "B904"]
+"tests/test_certificate.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "E731"]
+"tests/test_checks.py" = ["ANN001", "ANN002", "ANN003", "ANN201"]
+"tests/test_claude_code.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN205", "B905", "PLR0913", "UP031"]
+"tests/test_console.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "B008", "B905", "E731", "PLR0913"
+]
+"tests/test_critic.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN205", "PLR0913", "UP031"]
+"tests/test_dashboard.py" = ["ANN201"]
+"tests/test_dsse_one_encoding.py" = ["ANN201"]
+"tests/test_economic.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "SIM117"]
+"tests/test_ed25519_keys.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "B023", "RET503"]
+"tests/test_enterprise_case_study.py" = ["ANN201"]
+"tests/test_eval_adversarial.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "B905", "SIM117"]
+"tests/test_eval_core.py" = ["ANN001", "ANN002", "ANN003", "ANN201"]
+"tests/test_eval_runner.py" = ["ANN001", "ANN201", "ANN204", "SIM117"]
+"tests/test_eval_score.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "B007", "B905", "PLR0913"]
+"tests/test_evaluation_worlds.py" = ["ANN001", "ANN201", "ANN202", "PLR0913"]
+"tests/test_evolution.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "PLR0913"]
+"tests/test_evolve.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "B023", "B905"]
+"tests/test_experiment.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN205", "PLR0913"]
+"tests/test_experiment_githits_api.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "PLR0913"]
+"tests/test_external_witness.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_factory.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "E731", "F401", "PLR0913"]
+"tests/test_factory_autonomy.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "E731", "F401", "PLR0913"]
+"tests/test_forget.py" = ["ANN001", "ANN201", "ANN204"]
+"tests/test_g2_bridge_quota_floor.py" = ["ANN001", "ANN003", "ANN201"]
+"tests/test_g3_bridge_adversarial_pass.py" = ["ANN001", "ANN002", "ANN201", "PLR0913"]
+"tests/test_g4_positive_reconcile.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202"]
+"tests/test_g4_positive_reconcile_gate.py" = ["ANN001", "ANN201"]
+"tests/test_g5_protected_text.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "PLR0913", "SIM117"]
+"tests/test_g6_bridge_mapping.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "ANN204", "SIM117"]
+"tests/test_g8_existing_suite.py" = ["ANN201"]
+"tests/test_gaps.py" = ["ANN201"]
+"tests/test_githits.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "B023", "B905", "SIM102", "SIM117", "UP022"
+]
+"tests/test_githits_accounting.py" = ["ANN001", "ANN003", "ANN201", "ANN204", "B905"]
+"tests/test_githits_adversarial.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "B017"]
+"tests/test_githits_engineering_smoke.py" = ["ANN001", "ANN201", "ANN202"]
+"tests/test_githits_pace.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "B905", "PLR0913"]
+"tests/test_githits_skill.py" = ["ANN001", "ANN201"]
+"tests/test_gitspace.py" = ["ANN002", "ANN003", "ANN201", "ANN202", "SIM117"]
+"tests/test_governor.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "ANN205"]
+"tests/test_industrial.py" = ["ANN001", "ANN002", "ANN201", "ANN202"]
+"tests/test_inspector.py" = ["ANN001", "ANN201"]
+"tests/test_jev.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "ANN206", "B023", "PLR0913"]
+"tests/test_journal.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "SIM117"]
+"tests/test_main_history.py" = ["ANN201"]
+"tests/test_metrics.py" = ["ANN001", "ANN002", "ANN201", "ANN204"]
+"tests/test_model_comparison.py" = ["ANN001", "ANN201"]
+"tests/test_multihost.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202"]
+"tests/test_outcome.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "E731"]
+"tests/test_package.py" = ["ANN201"]
+"tests/test_pilot_dry_run.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "E731"]
+"tests/test_planner.py" = ["ANN001", "ANN201", "ANN202", "SIM117"]
+"tests/test_properties.py" = ["ANN001", "ANN201", "ANN202", "ANN204", "ANN205", "B904", "PLR0913", "UP037"]
+"tests/test_properties_journal.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "ANN204", "B904", "SIM105", "UP037"]
+"tests/test_protocol.py" = ["ANN201", "B017"]
+"tests/test_provider_failure_detail.py" = [
+    "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "B008", "PLR0913"
+]
+"tests/test_providers.py" = ["ANN001", "ANN002", "ANN201", "ANN202"]
+"tests/test_publish.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "PLR0913"]
+"tests/test_query_guard.py" = ["ANN001", "ANN003", "ANN201", "ANN202", "E731"]
+"tests/test_reconciliation.py" = ["ANN201"]
+"tests/test_resolution.py" = ["ANN201"]
+"tests/test_run_shards.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "E741"]
+"tests/test_runner.py" = ["ANN001", "ANN002", "ANN003", "ANN201", "ANN202"]
+"tests/test_scenario_suite.py" = ["ANN201", "SIM300"]
+"tests/test_scenarios.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "SIM105"]
+"tests/test_sdk_surface.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "SIM117"]
+"tests/test_security_review.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "ANN204", "ANN205", "B023", "E731", "SIM117"]
+"tests/test_server.py" = ["ANN001", "ANN201", "ANN204"]
+"tests/test_session.py" = ["ANN001", "ANN003", "ANN201", "ANN202"]
+"tests/test_session_applied_proof.py" = ["ANN001", "ANN201", "ANN204"]
+"tests/test_settle.py" = ["ANN001", "ANN002", "ANN201", "ANN202", "ANN204", "PLR0913"]
+"tests/test_simulation.py" = ["ANN201", "SIM105"]
+"tests/test_spec_v1.py" = ["ANN201", "ANN202", "F401"]
+"tests/test_syber_line0_contract.py" = ["ANN001", "ANN002", "ANN003", "ANN201"]
+"tests/test_witness.py" = ["ANN001", "ANN201", "ANN202", "E731", "PLR0913", "SIM117"]
+"tests/test_work.py" = ["ANN001", "ANN002", "ANN201", "ANN202"]
+# RATCHET-END
+
+# mypy --strict over the modules that are clean under it. Add a module when it becomes clean; never remove one.
+[tool.mypy]
+strict = true
+python_version = "3.11"
+follow_imports = "silent"
+files = [
+    "syberlabs/__init__.py",
+    "syberlabs/__main__.py",
+    "syberlabs/_patterns.py",
+    "syberlabs/attest_reconcile_map.py",
+    "syberlabs/canonical.py",
+    "syberlabs/clock.py",
+    "syberlabs/ed25519.py",
+    "syberlabs/errors.py",
+    "syberlabs/eval/__init__.py",
+    "syberlabs/events.py",
+    "syberlabs/factory/__init__.py",
+    "syberlabs/factory/__main__.py",
+    "syberlabs/jcs.py",
+    "syberlabs/mappings.py",
+    "syberlabs/metrics.py",
+    "syberlabs/protocol.py",
+    "syberlabs/search.py",
+    "syberlabs/values.py",
+    "syberwork/__init__.py",
+    "syberwork/smoke.py",
+    "syberwork/trace.py",
+]
+
+[[tool.mypy.overrides]]
+module = ["psycopg", "psycopg.*"]  # the optional postgres extra
+ignore_missing_imports = true

@@ -37,7 +37,7 @@ _ESCAPE_DCT.update({
 
 
 def _string(value: str) -> bytes:
-    def replace(match: re.Match) -> str:
+    def replace(match: re.Match[str]) -> str:
         return _ESCAPE_DCT[match.group(0)]
 
     try:
@@ -146,6 +146,6 @@ def jcs_digest_or_none(value: Any) -> str | None:
         return None
 
 
-def envelope_jcs(event: dict) -> str | None:
+def envelope_jcs(event: dict[str, Any]) -> str | None:
     """JCS SHA-256 of the fields the chain hashes. Not itself a chain link."""
     return jcs_digest_or_none({key: event[key] for key in DIGEST_FIELDS})

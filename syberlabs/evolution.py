@@ -176,32 +176,32 @@ def _check_ref(value: Any) -> None:
         raise _fail("promotion target_ref is not a valid branch ref")
 
 
-def check_evolution(doc: dict) -> None:
-    """Validate an optional ``evolution`` section. Unknown fields fail closed."""
-    if "evolution" not in doc:
-        return
-    evolution = _strict(doc["evolution"], "section", EVOLUTION_KEYS, EVOLUTION_KEYS)
+def _optional_int(section: dict[str, Any], key: str, low: int, high: int, message: str) -> None:
+    """Refuse an optional integer field outside ``low`` to ``high``."""
+    if key in section and not _int(section[key], low, high):
+        raise _fail(message)
 
-    scope = _strict(evolution["scope"], "scope", {"paths", "exclude", "max_files", "max_diff_bytes"}, {"paths"})
+
+def _check_scope(value: object) -> None:
+    scope = _strict(value, "scope", {"paths", "exclude", "max_files", "max_diff_bytes"}, {"paths"})
     _path_list(scope["paths"], "scope.paths", required=True)
     _path_list(scope.get("exclude"), "scope.exclude", required=False)
-    if "max_files" in scope and not _int(scope["max_files"], 1, MAX_PATHS):
-        raise _fail(f"scope.max_files must be 1 to {MAX_PATHS}")
-    if "max_diff_bytes" in scope and not _int(scope["max_diff_bytes"], 1, 10_000_000):
-        raise _fail("scope.max_diff_bytes must be 1 to 10000000")
+    _optional_int(scope, "max_files", 1, MAX_PATHS, f"scope.max_files must be 1 to {MAX_PATHS}")
+    _optional_int(scope, "max_diff_bytes", 1, 10_000_000, "scope.max_diff_bytes must be 1 to 10000000")
 
-    operators = evolution["operators"]
+
+def _check_operators(operators: object) -> None:
     if (not isinstance(operators, list) or not operators or len(operators) > MAX_OPERATORS
             or any(not isinstance(op, str) or not _NAME.match(op) for op in operators) or len(set(operators)) != len(operators)):
         raise _fail("operators must be distinct lowercase names")
 
-    budget = _strict(evolution["budget"], "budget", BUDGET_KEYS, {"max_candidates"})
+
+def _check_budget(value: object) -> None:
+    budget = _strict(value, "budget", BUDGET_KEYS, {"max_candidates"})
     if not _int(budget["max_candidates"], 1, MAX_PATHS):
         raise _fail(f"budget.max_candidates must be 1 to {MAX_PATHS}")
-    if "max_evaluations" in budget and not _int(budget["max_evaluations"], 0, MAX_PATHS):
-        raise _fail(f"budget.max_evaluations must be 0 to {MAX_PATHS}")
-    if "max_seconds" in budget and not _int(budget["max_seconds"], 1, 86_400):
-        raise _fail("budget.max_seconds must be 1 to 86400")
+    _optional_int(budget, "max_evaluations", 0, MAX_PATHS, f"budget.max_evaluations must be 0 to {MAX_PATHS}")
+    _optional_int(budget, "max_seconds", 1, 86_400, "budget.max_seconds must be 1 to 86400")
     if "prices" in budget:
         reason = check_prices(budget["prices"])
         if reason:
@@ -213,31 +213,39 @@ def check_evolution(doc: dict) -> None:
     if "strict" in budget and type(budget["strict"]) is not bool:
         raise _fail("budget.strict must be true or false")
 
-    evaluation = _strict(evolution["evaluation"], "evaluation",
-                         {"checks", "required", "max_age_seconds", "max_output_bytes"}, {"checks", "required"})
+
+def _argv_ok(argv: object) -> bool:
+    return (isinstance(argv, list) and bool(argv) and len(argv) <= MAX_ARGV
+            and all(isinstance(arg, str) and len(arg) <= 4096 and "\x00" not in arg for arg in argv) and bool(argv[0]))
+
+
+def _check_check(name: object, check: object) -> None:
+    if not isinstance(name, str) or not _NAME.match(name):
+        raise _fail("check names must be lowercase names")
+    _strict(check, f"check {name}", {"argv", "timeout_seconds"}, {"argv"})
+    if not _argv_ok(check["argv"]):
+        raise _fail(f"check {name} argv must be a list of strings; no shell is used")
+    _optional_int(check, "timeout_seconds", 1, 3600, f"check {name} timeout_seconds must be 1 to 3600")
+
+
+def _check_evaluation(value: object) -> None:
+    evaluation = _strict(value, "evaluation", {"checks", "required", "max_age_seconds", "max_output_bytes"},
+                         {"checks", "required"})
     checks = evaluation["checks"]
     if not isinstance(checks, dict) or not checks or len(checks) > MAX_CHECKS:
         raise _fail(f"evaluation.checks must name 1 to {MAX_CHECKS} checks")
     for name, check in checks.items():
-        if not isinstance(name, str) or not _NAME.match(name):
-            raise _fail("check names must be lowercase names")
-        _strict(check, f"check {name}", {"argv", "timeout_seconds"}, {"argv"})
-        argv = check["argv"]
-        if (not isinstance(argv, list) or not argv or len(argv) > MAX_ARGV
-                or any(not isinstance(arg, str) or len(arg) > 4096 or "\x00" in arg for arg in argv) or not argv[0]):
-            raise _fail(f"check {name} argv must be a list of strings; no shell is used")
-        if "timeout_seconds" in check and not _int(check["timeout_seconds"], 1, 3600):
-            raise _fail(f"check {name} timeout_seconds must be 1 to 3600")
+        _check_check(name, check)
     required = evaluation["required"]
     if (not isinstance(required, list) or not required or len(set(required)) != len(required)
             or any(name not in checks for name in required)):
         raise _fail("evaluation.required must list declared checks")
-    if "max_age_seconds" in evaluation and not _int(evaluation["max_age_seconds"], 1, 604_800):
-        raise _fail("evaluation.max_age_seconds must be 1 to 604800")
-    if "max_output_bytes" in evaluation and not _int(evaluation["max_output_bytes"], 1024, 1_048_576):
-        raise _fail("evaluation.max_output_bytes must be 1024 to 1048576")
+    _optional_int(evaluation, "max_age_seconds", 1, 604_800, "evaluation.max_age_seconds must be 1 to 604800")
+    _optional_int(evaluation, "max_output_bytes", 1024, 1_048_576, "evaluation.max_output_bytes must be 1024 to 1048576")
 
-    promotion = _strict(evolution["promotion"], "promotion", {"action", "roles", "approval_role", "target_ref"}, {"action", "roles"})
+
+def _check_promotion(value: object, doc: dict[str, Any]) -> None:
+    promotion = _strict(value, "promotion", {"action", "roles", "approval_role", "target_ref"}, {"action", "roles"})
     action = promotion["action"]
     if not isinstance(action, str) or not isinstance(doc["actions"].get(action), dict):
         raise _fail("promotion.action must be a contract action")
@@ -253,6 +261,18 @@ def check_evolution(doc: dict) -> None:
             raise _fail("promotion.approval_role must also be the promotion action's approval_role")
     if "target_ref" in promotion:
         _check_ref(promotion["target_ref"])
+
+
+def check_evolution(doc: dict[str, Any]) -> None:
+    """Validate an optional ``evolution`` section. Unknown fields fail closed."""
+    if "evolution" not in doc:
+        return
+    evolution = _strict(doc["evolution"], "section", EVOLUTION_KEYS, EVOLUTION_KEYS)
+    _check_scope(evolution["scope"])
+    _check_operators(evolution["operators"])
+    _check_budget(evolution["budget"])
+    _check_evaluation(evolution["evaluation"])
+    _check_promotion(evolution["promotion"], doc)
 
 
 def settings(contract: dict) -> dict | None:

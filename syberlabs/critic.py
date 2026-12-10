@@ -59,7 +59,7 @@ _PATH = re.compile(r"^[^\x00-\x1f\x7f]{1,4096}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
-def is_critic(name: str) -> bool:
+def is_critic(name: object) -> bool:
     """A check is a critic by name: ``critic`` or ``critic.<reviewer>``."""
     return isinstance(name, str) and (name == "critic" or name.startswith("critic."))
 
@@ -219,7 +219,7 @@ def observe(session, thread_id: str, body: dict, documents: list) -> list[dict]:
     return events
 
 
-def observation(history: list, candidate_id: str, check: str, output_digest: str) -> dict | None:
+def observation(history: list, candidate_id: str, check: str, output_digest: str | None) -> dict | None:
     """The host's critic observation for this check result, or None.
 
     Matched on the candidate, the check, and the digest of the check's output as the evaluation

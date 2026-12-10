@@ -32,26 +32,34 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from syberlabs import certificate
 from syberlabs import critic
 from syberlabs import githits
 from syberlabs import metrics
-from syberlabs.build import ACT_CLASSES, Kit, hint
+from syberlabs.build import ACT_CLASSES, Kit, Receipt, Thread, hint
 from syberlabs.ed25519 import public_from_seed
 from syberlabs.errors import Rejected
 from syberlabs.eval import cli as eval_cli
 from syberlabs.factory import cli as factory_cli
 from syberlabs.gitspace import Repo
 from syberlabs.providers import CommandProvider, PatchProvider, RepairProvider, split_command
+from syberlabs.search import Candidate
+
+if TYPE_CHECKING:
+    from syberlabs.evolve import FixedPolicy, JevPolicy
+
+Args = argparse.Namespace
 
 
-def _kit(args) -> Kit:
+def _kit(args: Args) -> Kit:
     return Kit.local(args.home, args.repo, actor=args.actor, roles=args.role or ("developer",))
 
 
-def _thread(kit: Kit, args):
+def _thread(kit: Kit, args: Args) -> Thread:
     current = kit.home / "current"
     name = args.thread or (current.read_text().strip() if current.exists() else None)
     if not name:
@@ -59,7 +67,7 @@ def _thread(kit: Kit, args):
     return kit.open(name)
 
 
-def _print_status(status: dict) -> None:
+def _print_status(status: dict[str, Any]) -> None:
     print(f"thread    {status['thread'][:8]}  {status['status']}")
     print(f"objective {status['objective']}")
     if status.get("act_class"):
@@ -94,7 +102,7 @@ def _print_status(status: dict) -> None:
     print(f"history   {status['events']} events, chain {'verified' if status['chain_valid'] else 'BROKEN'}")
 
 
-def _print_receipt(receipt) -> None:
+def _print_receipt(receipt: Receipt) -> None:
     line = f"{receipt.status}: {receipt.candidate or ''}"
     if receipt.reason:
         line += f" ({receipt.reason})"
@@ -361,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
-def _verify(args) -> int:
+def _verify(args: Args) -> int:
     """``syberlabs verify``: the key and the file, then Git and the journal when ``--repo`` names a repository."""
     public = certificate.read_public(args.public)
     path = Path(args.certificate)
@@ -381,49 +389,77 @@ def _verify(args) -> int:
     return 0 if report.passed else 1
 
 
-def _records(exports, kit: Kit | None, verify: bool = False) -> tuple[list[dict], dict]:
+Records = tuple[list[dict[str, Any]], dict[Any, Any]]
+
+
+def _verify_chains(path: str, events: list[dict[str, Any]]) -> None:
+    """Refuse an export whose hash chain does not verify, so an edited record is not counted."""
+    from syberlabs.events import verify_events
+
+    threads: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        threads.setdefault(event["case_id"], []).append(event)
+    for case_id, chain in threads.items():
+        try:
+            valid = verify_events(sorted(chain, key=lambda e: e["seq"]))
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise Rejected("export_unverified", f"{path}: the hash chain of thread {str(case_id)[:8]} does "
+                           "not verify; export it again with syberlabs export")
+
+
+def _export_record(path: str, verify: bool) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """One file written by ``syberlabs export``: its events, and its contract when it carries one."""
+    try:
+        record = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Rejected("export_unreadable", f"{path}: {type(exc).__name__}") from None
+    found = record.get("events") if isinstance(record, dict) else record
+    if not isinstance(found, list) or not all(
+            isinstance(e, dict) and {"case_id", "seq", "kind", "body", "hash"} <= set(e) for e in found):
+        raise Rejected("export_unreadable", f"{path}: no journal event list")
+    if verify:
+        _verify_chains(path, found)
+    contract = record.get("contract") if isinstance(record, dict) else None
+    if isinstance(contract, dict) and "id" in contract and "version" in contract:
+        return found, contract
+    return found, None
+
+
+def _export_records(exports: list[str], verify: bool) -> Records:
+    events: list[dict[str, Any]] = []
+    contracts: dict[Any, Any] = {}
+    for path in exports:
+        found, contract = _export_record(path, verify)
+        if contract is not None:
+            contracts[(contract["id"], contract["version"])] = contract
+        events += found
+    return events, contracts
+
+
+def _journal_records(kit: Kit) -> Records:
+    events: list[dict[str, Any]] = []
+    for case_id in kit.journal.thread_ids():
+        try:
+            events += kit.session.history(case_id)
+        except Rejected:
+            continue  # an unreadable thread is the dashboard's to show, not a number here
+    return events, dict(kit.session.contracts)
+
+
+def _records(exports: list[str] | None, kit: Kit | None, verify: bool = False) -> Records:
     """The events and contracts to fold: exported thread records when there is no Kit, else this home's journal.
-    ``verify`` refuses an export whose hash chain does not verify, so an edited record is not counted."""
-    events, contracts, seen = [], {}, set()
-    if kit is None:
-        for path in exports:
-            try:
-                record = json.loads(Path(path).read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise Rejected("export_unreadable", f"{path}: {type(exc).__name__}") from None
-            found = record.get("events") if isinstance(record, dict) else record
-            if not isinstance(found, list) or not all(
-                    isinstance(e, dict) and {"case_id", "seq", "kind", "body", "hash"} <= set(e) for e in found):
-                raise Rejected("export_unreadable", f"{path}: no journal event list")
-            if verify:
-                from syberlabs.events import verify_events
-
-                threads: dict[str, list[dict]] = {}
-                for event in found:
-                    threads.setdefault(event["case_id"], []).append(event)
-                for case_id, chain in threads.items():
-                    try:
-                        valid = verify_events(sorted(chain, key=lambda e: e["seq"]))
-                    except (KeyError, TypeError, ValueError):
-                        valid = False
-                    if not valid:
-                        raise Rejected("export_unverified", f"{path}: the hash chain of thread {str(case_id)[:8]} does "
-                                       "not verify; export it again with syberlabs export")
-            contract = record.get("contract") if isinstance(record, dict) else None
-            if isinstance(contract, dict) and "id" in contract and "version" in contract:
-                contracts[(contract["id"], contract["version"])] = contract
-            events += found
-    else:
-        for case_id in kit.journal.thread_ids():
-            try:
-                events += kit.session.history(case_id)
-            except Rejected:
-                continue  # an unreadable thread is the dashboard's to show, not a number here
-        contracts = dict(kit.session.contracts)
-    return [e for e in events if e["hash"] not in seen and not seen.add(e["hash"])], contracts
+    ``verify`` refuses an export whose hash chain does not verify, so an edited record is not counted.
+    An event that appears twice (by hash) is folded once, at its first appearance."""
+    events, contracts = _journal_records(kit) if kit is not None else _export_records(exports or [], verify)
+    unique: dict[str, dict[str, Any]] = {}
+    for event in events:
+        unique.setdefault(event["hash"], event)
+    return list(unique.values()), contracts
 
 
-def _metrics(args, kit: Kit | None) -> int:
+def _metrics(args: Args, kit: Kit | None) -> int:
     """``syberlabs metrics``: fold the journal (or exported records) into work items; print, and check if asked."""
     events, contracts = _records(args.exports, kit)
     items = metrics.work_items(events, contracts)
@@ -452,7 +488,7 @@ def _metrics(args, kit: Kit | None) -> int:
     return 1 if missing else 0
 
 
-def _settle(kit: Kit, args) -> int:
+def _settle(kit: Kit, args: Args) -> int:
     """``syberlabs settle``: one settlement pass. Exit 0 when every pull request was read, 1 when one was not."""
     from syberlabs import settle
     try:
@@ -469,13 +505,13 @@ def _settle(kit: Kit, args) -> int:
     return 1 if any(item.error for item in found) else 0
 
 
-def _intervened(thread, kit: Kit, kind: str, proposal: str | None = None) -> None:
+def _intervened(thread: Thread, kit: Kit, kind: str, proposal: str | None = None) -> None:
     """A thread command run by a person (not the host, not the unattended runner) leaves a human_intervention fact."""
     if thread.is_person(kit.actor):
         thread.record_intervention(kind, by=kit.actor, proposal=proposal)
 
 
-def _experiment(args, kit: Kit | None) -> int:
+def _experiment(args: Args, kit: Kit | None) -> int:
     """``syberlabs experiment report``: the experiment's items, their checks, and the arms compared."""
     from syberlabs import experiment
 
@@ -513,275 +549,390 @@ def _experiment(args, kit: Kit | None) -> int:
     return 0
 
 
-def _run(kit: Kit, args) -> int:
-    if args.command == "init":
-        contracts = sorted(p.name for p in (kit.home / "contracts").glob("*.json"))
-        print(f"{kit.home} is ready. Contracts: {', '.join(contracts)}. Policy: policy.json.")
-        print("Review the checks in the contract, then: syberlabs start \"what to change\"")
+
+def _init(kit: Kit, _args: Args) -> int:
+    contracts = sorted(p.name for p in (kit.home / "contracts").glob("*.json"))
+    print(f"{kit.home} is ready. Contracts: {', '.join(contracts)}. Policy: policy.json.")
+    print("Review the checks in the contract, then: syberlabs start \"what to change\"")
+    return 0
+
+
+def _start(kit: Kit, args: Args) -> int:
+    interrupted = {row["id"] for row in kit.threads() if row["state"] == "incomplete"}
+    thread = kit.start(args.objective, args.contract, paths=args.paths, act_class=args.act_class,
+                       unattended=args.unattended)
+    (kit.home / "current").write_text(thread.id + "\n")
+    verb = "completed interrupted start of" if thread.id in interrupted else "started"
+    print(f"{verb} {thread.id[:8]} on {thread.contract[0]}.v{thread.contract[1]} at {thread.base[:10]}")
+    if thread.act_class:
+        print(f"act class {thread.act_class}; a publishing effect states it with the admitting key")
+    if thread.unattended:
+        print("unattended: syberlabs run may accept an acceptable candidate on this thread")
+    print(f"accepting will move {thread.target_ref}; it never pushes or merges")
+    return 0
+
+
+def _threads(kit: Kit, _args: Args) -> int:
+    current = (kit.home / "current").read_text().strip() if (kit.home / "current").exists() else ""
+    for row in kit.threads():
+        mark = "*" if row["id"] == current else " "
+        note = "  [incomplete: start again with the same objective, or forget]" if row["state"] == "incomplete" else ""
+        print(f"{mark} {row['id'][:8]}  {row['contract']:16} {row['objective']}{note}")
+    return 0
+
+
+def _use(kit: Kit, args: Args) -> int:
+    thread = kit.open(args.id)
+    (kit.home / "current").write_text(thread.id + "\n")
+    print(f"current thread {thread.id[:8]}: {thread.objective}")
+    return 0
+
+
+def _inspect(kit: Kit, args: Args) -> int:
+    from syberlabs.inspector import make_inspector
+    server = make_inspector(kit, port=args.port)
+    print(f"inspector (read-only): {server.url}")
+    print("The token in the address is this run's access key. Ctrl-C stops the inspector.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def _memory(kit: Kit, _args: Args) -> int:
+    print(json.dumps(kit.memory(), indent=2))
+    return 0
+
+
+def _forget(kit: Kit, args: Args) -> int:
+    if args.export:
+        Path(args.export).write_text(json.dumps(kit.export(args.id), indent=2, sort_keys=True) + "\n")
+        print(f"wrote {args.export}")
+    found = kit.forget(args.id, reason=args.reason)
+    print(f"forgot {found['forgotten'][:8]}: history deleted, {found['candidate_refs_removed']} candidate refs removed; "
+          f"{found['kept']} and anything published are unchanged")
+    if found["receipt"]:
+        print(f"receipt kept: {len(found['receipt']['effects'])} effects, head {found['receipt']['head'][:12]}")
+    return 0
+
+
+def _prune(kit: Kit, args: Args) -> int:
+    print(f"removed {kit.prune(args.id)} candidate refs")
+    return 0
+
+
+def _contract_diff(kit: Kit, args: Args) -> int:
+    for change in kit.contract_diff(args.a, args.b):
+        print(f"{change['path']}: {json.dumps(change['before'])} -> {json.dumps(change['after'])}")
+    return 0
+
+
+def _run_loop(kit: Kit, args: Args) -> int:
+    if args.interval < 0:
+        raise Rejected("invalid_interval", "--interval is seconds, zero or more")
+    return kit.run(once=args.once, interval=args.interval, thread=args.run_thread or args.thread,
+                   publish=args.publish, log=print)
+
+
+def _status(thread: Thread, _kit: Kit, args: Args) -> int:
+    found = thread.status()
+    if args.json:
+        print(json.dumps(found, indent=2))
+    else:
+        _print_status(found)
+    return 0
+
+
+def _context(thread: Thread, _kit: Kit, args: Args) -> int:
+    excerpts = thread.context(query=args.query, drop=tuple(args.drop))
+    total = 0
+    for excerpt in excerpts:
+        total += len(excerpt.text.encode())
+        print(f"{excerpt.path}:{excerpt.start}-{excerpt.end}  ({excerpt.reason}, {len(excerpt.text.encode())} bytes)")
+        if args.show:
+            print(excerpt.text + "\n")
+    print(f"{len(excerpts)} excerpts, {total} bytes. Drop any with --drop PATH; this selection is recorded.")
+    return 0
+
+
+def _worktree_proposal(thread: Thread, _kit: Kit, args: Args) -> list[Candidate]:
+    changes, skipped = thread.worktree_changes()
+    if skipped:
+        print("left out (outside scope or binary): " + ", ".join(skipped))
+    if not changes:
+        raise Rejected("no_change", "no in-scope edits in the working tree")
+    return thread.propose(PatchProvider(changes, args.message or "working-tree edits",
+                                        name=args.name or "patch", revision=args.revision))
+
+
+def _evolve_policy(args: Args, migrate_every: int) -> FixedPolicy | JevPolicy | None:
+    """The ``--policy`` choice; None is the provider's own FixedPolicy."""
+    from syberlabs.evolve import EmpiricalPolicy, JevPolicy
+    if args.policy == "empirical":
+        return EmpiricalPolicy(population=args.population, generations=args.generations,
+                               crossover_every=args.crossover_every, seeds=args.seeds, migrate_every=migrate_every)
+    if args.policy == "jev":
+        return JevPolicy(generations=args.generations, seeds=args.seeds)
+    return None
+
+
+def _evolve_proposal(thread: Thread, kit: Kit, args: Args) -> list[Candidate]:
+    from syberlabs.evolve import CommandMutator, EvolutionaryProvider
+    mutator = CommandMutator(split_command(args.evolve), name=args.name or "command", cwd=kit.repo.root)
+    exchange = None
+    if args.exchange:
+        if not args.host or not args.topic:
+            raise Rejected("invalid_exchange", "--exchange needs --host and --topic")
+        exchange = kit.exchange(args.exchange, host=args.host, topic=args.topic)
+    migrate_every = args.migrate_every if exchange else 0
+    provider = EvolutionaryProvider(mutator, population=args.population, generations=args.generations,
+                                    crossover_every=args.crossover_every, seeds=args.seeds,
+                                    name=args.name or "command", revision=args.revision, exchange=exchange,
+                                    migrate_every=migrate_every, migrants=args.migrants,
+                                    policy=_evolve_policy(args, migrate_every))
+    return thread.propose(provider, seed=args.seed)
+
+
+def _repair_proposal(thread: Thread, kit: Kit, args: Args) -> list[Candidate]:
+    provider = RepairProvider(split_command(args.repair), name=args.name or "repair", revision=args.revision,
+                              cwd=kit.repo.root, max_calls=args.max_calls)
+    return thread.propose(provider, seed=args.seed)
+
+
+def _claude_code_proposal(thread: Thread, kit: Kit, args: Args) -> list[Candidate]:
+    from syberlabs.claude_code import ClaudeCodeProvider, parse_tools
+
+    # Lookup facts go through the search space (GitSearchSpace.observe), not a callback from here.
+    provider = ClaudeCodeProvider(kit.repo, bare=args.bare, trusted_tree=args.trusted_tree,
+                                  mcp_config=args.mcp_config, max_turns=args.max_turns, lane=args.lane,
+                                  allowed_tools=parse_tools(args.allowed_tools) if args.allowed_tools else None,
+                                  name=args.name or "claude-code", revision=args.revision,
+                                  max_calls=args.max_calls, guard_max_lines=args.guard_max_lines,
+                                  guard_max_chars=args.guard_max_chars,
+                                  allow_code_tools_with_mcp=args.allow_code_tools_with_mcp,
+                                  allow_unscreened_bare=args.allow_unscreened_bare,
+                                  githits=args.githits, arm=args.githits_arm,
+                                  thread_label=thread.id if args.githits else None)
+    return thread.propose(provider, seed=args.seed)
+
+
+def _command_proposal(thread: Thread, kit: Kit, args: Args) -> list[Candidate]:
+    provider = CommandProvider(split_command(args.provider_command), name=args.name or "command",
+                               revision=args.revision, cwd=kit.repo.root)
+    return thread.propose(provider)
+
+
+Proposer = Callable[[Thread, Kit, Args], list[Candidate]]
+
+
+def _proposer(args: Args) -> Proposer:
+    """The provider the flags chose; the argument parser makes them mutually exclusive, in this order."""
+    chosen: list[tuple[object, Proposer]] = [(args.from_worktree, _worktree_proposal), (args.evolve, _evolve_proposal),
+                                             (args.repair, _repair_proposal), (args.claude_code, _claude_code_proposal)]
+    return next((propose for flag, propose in chosen if flag), _command_proposal)
+
+
+def _search_line(thread: Thread, search: dict[str, Any]) -> str:
+    # A search that ended in error: the code as before, then why, on the same line: what the thread kept of the
+    # failure, which is numbers and fixed words and nothing a provider wrote (``Thread.search_failure``). The line
+    # without the words is a prefix of the line with them. They decide nothing, and when there are none the line
+    # is the old one.
+    line = f"search {search['id']} {search['stopped']}"
+    if search["error"]:
+        line += f" ({search['error']})"
+        words = thread.search_failure(search["id"])
+        line += f": {words}" if words else ""
+    if search["recommended"]:
+        line += f"; provider recommends {', '.join(search['recommended'])} (a signal, not a verdict)"
+    return line
+
+
+def _propose(thread: Thread, kit: Kit, args: Args) -> int:
+    found = _proposer(args)(thread, kit, args)
+    search = [e for e in thread.history() if e["kind"] == "search_finished"][-1]["body"]
+    for candidate in found:
+        violations = candidate.scope_violations + candidate.limit_violations
+        scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(violations)
+        print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
+    print(_search_line(thread, search))
+    if found:
+        print(f"next: syberlabs check {found[-1].id}")
+    return 0
+
+
+def _printable_tail(text: str) -> str:
+    """The last 1500 characters, re-encoded so a stream that could not be reconfigured at entry can still print them."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text[-1500:].encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+
+def _check(thread: Thread, kit: Kit, args: Args) -> int:
+    verdict = thread.check(args.candidate, rerun=args.rerun)
+    if args.rerun:
+        _intervened(thread, kit, "override")
+    if args.json:
+        print(json.dumps({"candidate": verdict.candidate, "acceptable": verdict.acceptable, "status": verdict.status,
+                          "reason": verdict.reason, "rule": verdict.rule,
+                          "checks": [c.__dict__ for c in verdict.checks], "untested": verdict.untested,
+                          "base_current": verdict.base_current, "hint": verdict.hint}, indent=2))
+        return 0 if verdict.acceptable else 1
+    print(verdict.summary())
+    for result in verdict.checks:
+        if result.state not in ("passed", "not_run") and result.output_tail:
+            print(f"--- {result.name} output (tail) ---\n{_printable_tail(result.output_tail)}")
+    return 0 if verdict.acceptable else 1
+
+
+def _findings(thread: Thread, _kit: Kit, args: Args) -> int:
+    view = thread._view(args.candidate)
+    if not critic.critic_checks(thread.config["evaluation"]["checks"]):
+        print("this contract has no critic check (a check named critic or critic.<reviewer>)")
         return 0
-    if args.command == "start":
-        interrupted = {row["id"] for row in kit.threads() if row["state"] == "incomplete"}
-        thread = kit.start(args.objective, args.contract, paths=args.paths, act_class=args.act_class,
-                           unattended=args.unattended)
-        (kit.home / "current").write_text(thread.id + "\n")
-        verb = "completed interrupted start of" if thread.id in interrupted else "started"
-        print(f"{verb} {thread.id[:8]} on {thread.contract[0]}.v{thread.contract[1]} at {thread.base[:10]}")
-        if thread.act_class:
-            print(f"act class {thread.act_class}; a publishing effect states it with the admitting key")
-        if thread.unattended:
-            print("unattended: syberlabs run may accept an acceptable candidate on this thread")
-        print(f"accepting will move {thread.target_ref}; it never pushes or merges")
-        return 0
-    if args.command == "threads":
-        current = (kit.home / "current").read_text().strip() if (kit.home / "current").exists() else ""
-        for row in kit.threads():
-            mark = "*" if row["id"] == current else " "
-            note = "  [incomplete: start again with the same objective, or forget]" if row["state"] == "incomplete" else ""
-            print(f"{mark} {row['id'][:8]}  {row['contract']:16} {row['objective']}{note}")
-        return 0
-    if args.command == "use":
-        thread = kit.open(args.id)
-        (kit.home / "current").write_text(thread.id + "\n")
-        print(f"current thread {thread.id[:8]}: {thread.objective}")
-        return 0
-    if args.command == "inspect":
-        from syberlabs.inspector import make_inspector
-        server = make_inspector(kit, port=args.port)
-        print(f"inspector (read-only): {server.url}")
-        print("The token in the address is this run's access key. Ctrl-C stops the inspector.")
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
-        return 0
-    if args.command == "memory":
-        print(json.dumps(kit.memory(), indent=2))
-        return 0
-    if args.command == "forget":
-        if args.export:
-            Path(args.export).write_text(json.dumps(kit.export(args.id), indent=2, sort_keys=True) + "\n")
-            print(f"wrote {args.export}")
-        found = kit.forget(args.id, reason=args.reason)
-        print(f"forgot {found['forgotten'][:8]}: history deleted, {found['candidate_refs_removed']} candidate refs removed; "
-              f"{found['kept']} and anything published are unchanged")
-        if found["receipt"]:
-            print(f"receipt kept: {len(found['receipt']['effects'])} effects, head {found['receipt']['head'][:12]}")
-        return 0
-    if args.command == "prune":
-        print(f"removed {kit.prune(args.id)} candidate refs")
-        return 0
-    if args.command == "contract-diff":
-        for change in kit.contract_diff(args.a, args.b):
-            print(f"{change['path']}: {json.dumps(change['before'])} -> {json.dumps(change['after'])}")
-        return 0
+    reviews = critic.reviews(thread.history(), view)
+    if not reviews:
+        print(f"no critic observation for {args.candidate}; run: syberlabs check {args.candidate}")
+        return 1
+    for name, found in reviews:
+        for finding in found["findings"]:
+            line = "" if finding.get("line") is None else str(finding["line"])
+            print(f"{finding['severity']} {finding['file']}:{line} {finding['claim']}")
+        if found.get("truncated"):
+            print(f"[{name}: findings truncated in the record; full document digest {found['findings_digest']}]")
+    if not any(found["findings"] for _name, found in reviews):
+        print("no findings")
+    return 0
+
+
+def _diff(thread: Thread, _kit: Kit, args: Args) -> int:
+    sys.stdout.write(thread.diff(args.candidate))
+    return 0
+
+
+def _accept(thread: Thread, kit: Kit, args: Args) -> int:
+    receipt = thread.accept(args.candidate)
+    if receipt.proposal_id:
+        _intervened(thread, kit, "approve", receipt.proposal_id)
+    _print_receipt(receipt)
+    return 0 if receipt.status == "succeeded" else 1
+
+
+def _approve(thread: Thread, kit: Kit, args: Args) -> int:
+    if args.action:
+        receipt = thread.approve_action(args.action, actor=kit.actor, roles=kit.roles)
+    elif args.candidate:
+        receipt = thread.approve(args.candidate, actor=kit.actor, roles=kit.roles)
+    else:
+        raise Rejected("nothing_to_approve", "name a candidate or --action")
+    _intervened(thread, kit, "approve", receipt.proposal_id)
+    _print_receipt(receipt)
+    return 0
+
+
+def _note(thread: Thread, kit: Kit, args: Args) -> int:
+    event = thread.record_intervention(args.intervention, by=kit.actor, note=args.note)
+    print(f"recorded human_intervention {args.intervention} by {kit.actor} ({event['hash'][:12]})")
+    return 0
+
+
+def _record_review(thread: Thread, kit: Kit, args: Args) -> int:
+    if not (args.verdict and args.reviewer and args.revision):
+        raise Rejected("invalid_review", "--record needs --verdict, --reviewer and --revision")
+    event = thread.record_review(args.verdict, reviewer=args.reviewer, revision=args.revision, by=kit.actor,
+                                 findings_high=args.findings_high, url=args.url)
+    print(f"recorded review {args.verdict} by {args.reviewer} on {args.revision[:12]} ({event['hash'][:12]})")
+    return 0
+
+
+def _review(thread: Thread, kit: Kit, args: Args) -> int:
+    if args.record:
+        return _record_review(thread, kit, args)
+    found = [value for value in (metrics.fact(e, metrics.REVIEW) for e in thread.history()) if value is not None]
+    for value in found:
+        url = f" {value['comment_url']}" if value.get("comment_url") else ""
+        print(f"{value['verdict']:4} {value['reviewer']} {value['revision'][:12]} {value['at']}{url}")
+    if not found:
+        print("no review recorded; record one with: syberlabs review --record --verdict pass|fail "
+              "--reviewer NAME --revision COMMIT")
+    return 0
+
+
+def _label(thread: Thread, kit: Kit, args: Args) -> int:
+    event = thread.record_experiment(args.name, item=args.item, arm=args.arm, by=kit.actor, tags=args.tag)
+    late = any(e["kind"] == "candidate_registered" for e in thread.history())
+    print(f"recorded experiment {args.name}: item {args.item}, arm {args.arm} ({event['hash'][:12]})"
+          + ("; written after this thread's first candidate, so the report marks it labelled_late" if late else ""))
+    return 0
+
+
+def _publish(thread: Thread, _kit: Kit, args: Args) -> int:
+    receipt = thread.publish(args.action)
+    _print_receipt(receipt)
+    return 0 if receipt.status == "succeeded" else 1
+
+
+def _recover(thread: Thread, _kit: Kit, _args: Args) -> int:
+    receipts = thread.recover()
+    for receipt in receipts:
+        _print_receipt(receipt)
+    if not receipts:
+        print("nothing to recover")
+    return 0
+
+
+def _log(thread: Thread, _kit: Kit, _args: Args) -> int:
+    for event in thread.history():
+        body = event["body"]
+        detail = body.get("id") or body.get("candidate") or body.get("proposal_id") or body.get("key") or ""
+        extra = body.get("reason") or body.get("stopped") or body.get("status") or ""
+        print(f"{event['seq']:4} {event['kind']:22} {str(detail)[:40]:40} {extra}")
+    return 0
+
+
+def _certify(thread: Thread, kit: Kit, args: Args) -> int:
+    seed = certificate.load_seed(args.seed_env)
+    envelope, payload = certificate.certify(kit, thread.id, args.candidate, seed=seed, seed_env=args.seed_env,
+                                            bare=args.bare)
+    out = Path(args.out) if args.out else kit.home / "certificates" / f"{thread.id[:8]}-{args.candidate}.json"
+    cert, pub = certificate.write_certificate(envelope, public_from_seed(seed), out)
+    print(certificate.summary(payload))
+    print(f"wrote {cert} and {pub} (ed25519 key {envelope['signatures'][0]['keyid'][:10]}, "
+          f"seed from ${args.seed_env}, signed in this process)")
+    print(f"next: syberlabs verify {cert} --public {pub} --repo .")
+    return 0
+
+
+def _export(thread: Thread, kit: Kit, args: Args) -> int:
+    data = json.dumps(kit.export(thread.id), indent=2, sort_keys=True)
+    if args.out:
+        Path(args.out).write_text(data + "\n")
+        print(f"wrote {args.out}")
+    else:
+        print(data)
+    return 0
+
+
+_KIT_COMMANDS: dict[str, Callable[[Kit, Args], int]] = {
+    "init": _init, "start": _start, "threads": _threads, "use": _use, "inspect": _inspect, "memory": _memory,
+    "forget": _forget, "prune": _prune, "contract-diff": _contract_diff, "settle": _settle, "run": _run_loop,
+    "metrics": lambda kit, args: _metrics(args, kit),
+}
+_THREAD_COMMANDS: dict[str, Callable[[Thread, Kit, Args], int]] = {
+    "status": _status, "context": _context, "propose": _propose, "check": _check, "findings": _findings,
+    "diff": _diff, "accept": _accept, "approve": _approve, "note": _note, "review": _review, "experiment": _label,
+    "publish": _publish, "recover": _recover, "log": _log, "certify": _certify, "export": _export,
+}
+
+
+def _run(kit: Kit, args: Args) -> int:
     if args.command == "experiment" and args.experiment_command == "report":
         return _experiment(args, kit)
-    if args.command == "metrics":
-        return _metrics(args, kit)
-    if args.command == "settle":
-        return _settle(kit, args)
-    if args.command == "run":
-        if args.interval < 0:
-            raise Rejected("invalid_interval", "--interval is seconds, zero or more")
-        return kit.run(once=args.once, interval=args.interval, thread=args.run_thread or args.thread,
-                       publish=args.publish, log=print)
-
-    thread = _thread(kit, args)
-    if args.command == "status":
-        found = thread.status()
-        print(json.dumps(found, indent=2)) if args.json else _print_status(found)
-    elif args.command == "context":
-        excerpts = thread.context(query=args.query, drop=tuple(args.drop))
-        total = 0
-        for excerpt in excerpts:
-            total += len(excerpt.text.encode())
-            print(f"{excerpt.path}:{excerpt.start}-{excerpt.end}  ({excerpt.reason}, {len(excerpt.text.encode())} bytes)")
-            if args.show:
-                print(excerpt.text + "\n")
-        print(f"{len(excerpts)} excerpts, {total} bytes. Drop any with --drop PATH; this selection is recorded.")
-    elif args.command == "propose":
-        if args.from_worktree:
-            changes, skipped = thread.worktree_changes()
-            if skipped:
-                print("left out (outside scope or binary): " + ", ".join(skipped))
-            if not changes:
-                raise Rejected("no_change", "no in-scope edits in the working tree")
-            found = thread.propose(PatchProvider(changes, args.message or "working-tree edits",
-                                                 name=args.name or "patch", revision=args.revision))
-        elif args.evolve:
-            from syberlabs.evolve import CommandMutator, EvolutionaryProvider
-            mutator = CommandMutator(split_command(args.evolve), name=args.name or "command", cwd=kit.repo.root)
-            exchange = None
-            if args.exchange:
-                if not args.host or not args.topic:
-                    raise Rejected("invalid_exchange", "--exchange needs --host and --topic")
-                exchange = kit.exchange(args.exchange, host=args.host, topic=args.topic)
-            policy = None  # FixedPolicy, built by the provider
-            if args.policy == "empirical":
-                from syberlabs.evolve import EmpiricalPolicy
-                policy = EmpiricalPolicy(population=args.population, generations=args.generations,
-                                         crossover_every=args.crossover_every, seeds=args.seeds,
-                                         migrate_every=args.migrate_every if exchange else 0)
-            elif args.policy == "jev":
-                from syberlabs.evolve import JevPolicy
-                policy = JevPolicy(generations=args.generations, seeds=args.seeds)
-            provider = EvolutionaryProvider(mutator, population=args.population, generations=args.generations,
-                                            crossover_every=args.crossover_every, seeds=args.seeds,
-                                            name=args.name or "command", revision=args.revision, exchange=exchange,
-                                            migrate_every=args.migrate_every if exchange else 0,
-                                            migrants=args.migrants, policy=policy)
-            found = thread.propose(provider, seed=args.seed)
-        elif args.repair:
-            provider = RepairProvider(split_command(args.repair), name=args.name or "repair", revision=args.revision,
-                                      cwd=kit.repo.root, max_calls=args.max_calls)
-            found = thread.propose(provider, seed=args.seed)
-        elif args.claude_code:
-            from syberlabs.claude_code import ClaudeCodeProvider, parse_tools
-
-            # Lookup facts go through the search space (GitSearchSpace.observe), not a callback from here.
-            provider = ClaudeCodeProvider(kit.repo, bare=args.bare, trusted_tree=args.trusted_tree,
-                                          mcp_config=args.mcp_config, max_turns=args.max_turns, lane=args.lane,
-                                          allowed_tools=parse_tools(args.allowed_tools) if args.allowed_tools else None,
-                                          name=args.name or "claude-code", revision=args.revision,
-                                          max_calls=args.max_calls, guard_max_lines=args.guard_max_lines,
-                                          guard_max_chars=args.guard_max_chars,
-                                          allow_code_tools_with_mcp=args.allow_code_tools_with_mcp,
-                                          allow_unscreened_bare=args.allow_unscreened_bare,
-                                          githits=args.githits, arm=args.githits_arm,
-                                          thread_label=thread.id if args.githits else None)
-            found = thread.propose(provider, seed=args.seed)
-        else:
-            provider = CommandProvider(split_command(args.provider_command), name=args.name or "command", revision=args.revision,
-                                       cwd=kit.repo.root)
-            found = thread.propose(provider)
-        search = [e for e in thread.history() if e["kind"] == "search_finished"][-1]["body"]
-        for candidate in found:
-            scope = "" if candidate.in_scope else "  OUT OF SCOPE: " + ", ".join(candidate.scope_violations + candidate.limit_violations)
-            print(f"{candidate.id}: {len(candidate.changed_paths)} files, {candidate.diff_bytes} diff bytes, provisional{scope}")
-        # A search that ended in error: the code as before, then why, on the same line: what the thread kept of the
-        # failure, which is numbers and fixed words and nothing a provider wrote (``Thread.search_failure``). The line
-        # without the words is a prefix of the line with them. They decide nothing, and when there are none the line
-        # is the old one.
-        words = thread.search_failure(search["id"]) if search["error"] else ""
-        print(f"search {search['id']} {search['stopped']}" + (f" ({search['error']})" if search["error"] else "")
-              + (f": {words}" if words else "")
-              + (f"; provider recommends {', '.join(search['recommended'])} (a signal, not a verdict)" if search["recommended"] else ""))
-        if found:
-            print(f"next: syberlabs check {found[-1].id}")
-    elif args.command == "check":
-        verdict = thread.check(args.candidate, rerun=args.rerun)
-        if args.rerun:
-            _intervened(thread, kit, "override")
-        if args.json:
-            print(json.dumps({"candidate": verdict.candidate, "acceptable": verdict.acceptable, "status": verdict.status,
-                              "reason": verdict.reason, "rule": verdict.rule,
-                              "checks": [c.__dict__ for c in verdict.checks], "untested": verdict.untested,
-                              "base_current": verdict.base_current, "hint": verdict.hint}, indent=2))
-        else:
-            print(verdict.summary())
-            for result in verdict.checks:
-                if result.state not in ("passed", "not_run") and result.output_tail:
-                    tail = result.output_tail[-1500:]
-                    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-                    # The stream was reconfigured at entry when it could be; a stream that could
-                    # not be is still given text it can encode.
-                    tail = tail.encode(encoding, errors="replace").decode(encoding, errors="replace")
-                    print(f"--- {result.name} output (tail) ---\n{tail}")
-        return 0 if verdict.acceptable else 1
-    elif args.command == "findings":
-        view = thread._view(args.candidate)
-        if not critic.critic_checks(thread.config["evaluation"]["checks"]):
-            print("this contract has no critic check (a check named critic or critic.<reviewer>)")
-            return 0
-        reviews = critic.reviews(thread.history(), view)
-        if not reviews:
-            print(f"no critic observation for {args.candidate}; run: syberlabs check {args.candidate}")
-            return 1
-        for name, found in reviews:
-            for finding in found["findings"]:
-                line = "" if finding.get("line") is None else str(finding["line"])
-                print(f"{finding['severity']} {finding['file']}:{line} {finding['claim']}")
-            if found.get("truncated"):
-                print(f"[{name}: findings truncated in the record; full document digest {found['findings_digest']}]")
-        if not any(found["findings"] for _name, found in reviews):
-            print("no findings")
-    elif args.command == "diff":
-        sys.stdout.write(thread.diff(args.candidate))
-    elif args.command == "accept":
-        receipt = thread.accept(args.candidate)
-        if receipt.proposal_id:
-            _intervened(thread, kit, "approve", receipt.proposal_id)
-        _print_receipt(receipt)
-        return 0 if receipt.status == "succeeded" else 1
-    elif args.command == "approve":
-        if args.action:
-            receipt = thread.approve_action(args.action, actor=kit.actor, roles=kit.roles)
-        elif args.candidate:
-            receipt = thread.approve(args.candidate, actor=kit.actor, roles=kit.roles)
-        else:
-            raise Rejected("nothing_to_approve", "name a candidate or --action")
-        _intervened(thread, kit, "approve", receipt.proposal_id)
-        _print_receipt(receipt)
-    elif args.command == "note":
-        event = thread.record_intervention(args.intervention, by=kit.actor, note=args.note)
-        print(f"recorded human_intervention {args.intervention} by {kit.actor} ({event['hash'][:12]})")
-    elif args.command == "review":
-        if args.record:
-            if not (args.verdict and args.reviewer and args.revision):
-                raise Rejected("invalid_review", "--record needs --verdict, --reviewer and --revision")
-            event = thread.record_review(args.verdict, reviewer=args.reviewer, revision=args.revision, by=kit.actor,
-                                         findings_high=args.findings_high, url=args.url)
-            print(f"recorded review {args.verdict} by {args.reviewer} on {args.revision[:12]} ({event['hash'][:12]})")
-        else:
-            found = [metrics.fact(e, metrics.REVIEW) for e in thread.history()]
-            found = [value for value in found if value is not None]
-            for value in found:
-                print(f"{value['verdict']:4} {value['reviewer']} {value['revision'][:12]} {value['at']}"
-                      + (f" {value['comment_url']}" if value.get("comment_url") else ""))
-            if not found:
-                print("no review recorded; record one with: syberlabs review --record --verdict pass|fail "
-                      "--reviewer NAME --revision COMMIT")
-    elif args.command == "experiment":
-        event = thread.record_experiment(args.name, item=args.item, arm=args.arm, by=kit.actor, tags=args.tag)
-        late = any(e["kind"] == "candidate_registered" for e in thread.history())
-        print(f"recorded experiment {args.name}: item {args.item}, arm {args.arm} ({event['hash'][:12]})"
-              + ("; written after this thread's first candidate, so the report marks it labelled_late" if late else ""))
-    elif args.command == "publish":
-        receipt = thread.publish(args.action)
-        _print_receipt(receipt)
-        return 0 if receipt.status == "succeeded" else 1
-    elif args.command == "recover":
-        receipts = thread.recover()
-        for receipt in receipts:
-            _print_receipt(receipt)
-        if not receipts:
-            print("nothing to recover")
-    elif args.command == "log":
-        for event in thread.history():
-            body = event["body"]
-            detail = body.get("id") or body.get("candidate") or body.get("proposal_id") or body.get("key") or ""
-            extra = body.get("reason") or body.get("stopped") or body.get("status") or ""
-            print(f"{event['seq']:4} {event['kind']:22} {str(detail)[:40]:40} {extra}")
-    elif args.command == "certify":
-        seed = certificate.load_seed(args.seed_env)
-        envelope, payload = certificate.certify(kit, thread.id, args.candidate, seed=seed, seed_env=args.seed_env,
-                                                bare=args.bare)
-        out = Path(args.out) if args.out else kit.home / "certificates" / f"{thread.id[:8]}-{args.candidate}.json"
-        cert, pub = certificate.write_certificate(envelope, public_from_seed(seed), out)
-        print(certificate.summary(payload))
-        print(f"wrote {cert} and {pub} (ed25519 key {envelope['signatures'][0]['keyid'][:10]}, "
-              f"seed from ${args.seed_env}, signed in this process)")
-        print(f"next: syberlabs verify {cert} --public {pub} --repo .")
-    elif args.command == "export":
-        data = json.dumps(kit.export(thread.id), indent=2, sort_keys=True)
-        if args.out:
-            Path(args.out).write_text(data + "\n")
-            print(f"wrote {args.out}")
-        else:
-            print(data)
-    return 0
+    kit_command = _KIT_COMMANDS.get(args.command)
+    if kit_command is not None:
+        return kit_command(kit, args)
+    return _THREAD_COMMANDS[args.command](_thread(kit, args), kit, args)
 
 
 if __name__ == "__main__":

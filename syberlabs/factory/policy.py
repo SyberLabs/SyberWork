@@ -36,7 +36,6 @@ QUESTIONS = ("next_feature", "proposer_arm", "budget_tier", "after_failure", "wo
 TIERS = ("S", "M", "L")
 AFTER_FAILURE = ("retry_same", "retry_escalate_arm", "escalate_owner", "park")
 WORTH = ("continue", "stop")
-SOURCES = ("offline", "shadow", "rule")
 
 
 @dataclass(frozen=True)

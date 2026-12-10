@@ -19,7 +19,8 @@ def credential_prefixes(text: str) -> list[str]:
     resumes one character on, so the ``ghp_`` after the hyphen does. Ordinary words ending in ``sk`` followed by a
     hyphen (``risk-assessment``, ``task-list``, ``disk-cleanup``) are therefore not ``sk-`` keys.
     """
-    found, position = [], 0
+    found: list[str] = []
+    position = 0
     while True:
         match = SECRET.search(text, position)
         if match is None:

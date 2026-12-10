@@ -9,7 +9,7 @@ import re
 import socket
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import _splithost, _splittag, _splittype, unquote, unwrap, urlsplit
 
 from syberlabs.errors import Rejected
 
@@ -80,12 +80,24 @@ def _plain_host(host: str) -> bool:
 
 
 def _dialed_host(url: str) -> str | None:
-    """The host ``urllib.request`` would connect to for ``url``, without its port and brackets."""
+    """The host ``urllib.request`` would connect to for ``url``, without its port and brackets.
+
+    These are the steps ``urllib.request.Request`` takes to find its host (unwrap, drop the fragment, split
+    off the scheme, then the host, then unquote it), run as parsing alone: no request object is built from
+    a URL that has not been accepted yet.
+    """
     try:
-        dialed = urllib.request.Request(url).host
+        full = unwrap(url)
+        urlsplit(full)  # Request refuses a URL urlparse refuses
     except ValueError:
         return None
-    found = urlsplit("//" + dialed).hostname
+    scheme, rest = _splittype(_splittag(full)[0])
+    if scheme is None:
+        return None
+    host, _selector = _splithost(rest)
+    if not host:
+        return None
+    found = urlsplit("//" + unquote(host)).hostname
     return found.lower() if found else None
 
 
@@ -199,6 +211,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
                 if sock is not None:
                     sock.close()
         raise last if last is not None else OSError("no address to connect to")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: urllib raises ``HTTPError`` with the 3xx status, so a credential never follows a
+    ``Location`` to another origin."""
+
+    def redirect_request(self, *_request: object) -> None:  # urllib passes (req, fp, code, msg, headers, newurl)
+        return None
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):

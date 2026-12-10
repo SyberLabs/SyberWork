@@ -53,7 +53,8 @@ import re
 import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
 
 from syberlabs import _patterns, critic
 from syberlabs.clock import as_seconds
@@ -97,7 +98,7 @@ class Metric:
     def known(self) -> bool:
         return self.value is not None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {"value": UNKNOWN if self.value is None else self.value, "basis": list(self.basis), "note": self.note}
 
 
@@ -127,12 +128,13 @@ class WorkItemMetrics:
     def metric(self, name: str) -> Metric:
         if name not in METRICS + ("opened", "lookups_blocked"):
             raise KeyError(name)
-        return getattr(self, name)
+        found: Metric = getattr(self, name)
+        return found
 
     def unknown(self) -> list[str]:
         return [name for name in METRICS if not self.metric(name).known]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         found = {"thread": self.thread, "contract": self.contract, "act_class": self.act_class,
                  "started_at": utc(self.started_at), "unattended": self.unattended, "cancelled": self.cancelled,
                  "pull_request": self.pull_request, "cost_basis": self.cost_basis, "lane": self.lane,
@@ -149,7 +151,7 @@ def utc(at: int | float | None) -> str | None:
     return datetime.fromtimestamp(as_seconds(at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def parse_time(text: str) -> float | None:
+def parse_time(text: object) -> float | None:
     """``YYYY-MM-DD`` or ISO 8601 (``Z`` allowed) as epoch seconds, UTC when no offset is given; None if unreadable."""
     if not isinstance(text, str) or not text:
         return None
@@ -162,29 +164,31 @@ def parse_time(text: str) -> float | None:
     return found.timestamp()
 
 
-def fact(event: dict, key: str) -> dict | None:
+def fact(event: dict[str, Any], key: str) -> dict[str, Any] | None:
     """The value of a verified host observation under ``key``, or None."""
-    body = event.get("body") if isinstance(event.get("body"), dict) else {}
-    if (event.get("kind") == "observed" and body.get("key") == key and body.get("verified") is True
-            and body.get("actor") == HOST and isinstance(body.get("value"), dict)):
-        return body["value"]
+    body = event.get("body")
+    if not isinstance(body, dict) or event.get("kind") != "observed":
+        return None
+    value = body.get("value")
+    if body.get("key") == key and body.get("verified") is True and body.get("actor") == HOST and isinstance(value, dict):
+        return value
     return None
 
 
-def _count(value) -> int | None:
+def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _failed(checks: list, required: Sequence[str] | None) -> bool:
+def _failed(checks: list[Any], required: Sequence[str] | None) -> bool:
     return any(isinstance(c, dict) and c.get("state") != "passed" and (required is None or c.get("name") in required)
                for c in checks)
 
 
-def _usage(value) -> dict | None:
+def _usage(value: object) -> dict[str, Any] | None:
     return value if isinstance(value, dict) and value else None
 
 
-def _required(contracts, contract) -> list[str] | None:
+def _required(contracts: Mapping[Any, Any] | None, contract: object) -> list[str] | None:
     if not contracts or not isinstance(contract, (list, tuple)) or len(contract) != 2:
         return None
     doc = contracts.get(tuple(contract)) or contracts.get(f"{contract[0]}.v{contract[1]}")
@@ -192,12 +196,12 @@ def _required(contracts, contract) -> list[str] | None:
     return list(found) if isinstance(found, list) else None
 
 
-def _cost(events: list[dict]) -> tuple[str, Metric]:
+def _cost(events: list[dict[str, Any]]) -> tuple[str, Metric]:
     """Dollars per search from ``search_finished.spend``; a search that never finished adds its registrations' spend."""
-    dollars: list = []
+    dollars: list[Any] = []
     basis: list[str] = []
     host_observed = unpriced = declared = False
-    pending: list[tuple[str, dict]] = []  # registrations' spend in a search that has not finished
+    pending: list[tuple[str, dict[str, Any]]] = []  # registrations' spend in a search that has not finished
     for event in events:
         kind, body = event["kind"], event["body"]
         spend = body.get("spend") if kind in ("candidate_registered", "search_finished") else None
@@ -233,26 +237,26 @@ def _cost(events: list[dict]) -> tuple[str, Metric]:
     return "none", Metric(None, tuple(basis), "no model call crossed the host's meter; the work happened outside it")
 
 
-def _add(dollars: list, basis: list, event_hash: str, spend: dict) -> None:
+def _add(dollars: list[Any], basis: list[Any], event_hash: str, spend: dict[str, Any]) -> None:
     value = spend.get("dollars")
     dollars.append(value if isinstance(value, (int, float)) and not isinstance(value, bool) else None)
     basis.append(event_hash)
 
 
-def _githits_mismatch(signal) -> bool:
+def _githits_mismatch(signal: object) -> bool:
     """A call whose ``signal.githits`` (``claude_code``, ``githits=True``) reports that its launcher calls and its
     GitHits client records disagree."""
     found = signal.get("githits") if isinstance(signal, dict) else None
     return isinstance(found, dict) and bool(found.get("mismatch"))
 
 
-def _harness_turns(signal) -> int:
+def _harness_turns(signal: object) -> int:
     """The calls one registration stands for: ``signal.harness_turns`` when a harness declared it, else one."""
     turns = signal.get("harness_turns") if isinstance(signal, dict) else None
     return turns if type(turns) is int and turns >= 1 else 1
 
 
-def _lane(registrations: list[dict], cost: Metric) -> tuple[str | None, Metric]:
+def _lane(registrations: list[dict[str, Any]], cost: Metric) -> tuple[str | None, Metric]:
     """The registrations' declared lane, and the cost labelled with it. A lane without a per-call bill
     (``signal.cost_basis`` ``none``) leaves an unknown cost unknown, with the reason."""
     signals = [e["body"].get("signal") for e in registrations]
@@ -267,22 +271,32 @@ def _lane(registrations: list[dict], cost: Metric) -> tuple[str | None, Metric]:
     return lane, Metric(cost.value, cost.basis, f"{cost.note}; lane {lane}, cost_basis {'/'.join(sorted(map(str, bases)))}")
 
 
-def _thread(case_id: str, events: list[dict], contracts) -> WorkItemMetrics:
-    created = next((e for e in events if e["kind"] == "case_created"), None)
-    body = created["body"] if created else {}
-    inputs = body.get("inputs") if isinstance(body.get("inputs"), dict) else {}
-    contract = body.get("contract")
-    required = _required(contracts, contract)
-    runner = next((f.get("by") for f in (fact(e, UNATTENDED) for e in events) if f and f.get("unattended") is True), None)
-    agents = {HOST} | ({runner} if isinstance(runner, str) else set())
-    registrations = [e for e in events if e["kind"] == "candidate_registered" and e["body"].get("operator") != "migration"]
-    cancel = next((e for e in events if e["kind"] == "case_cancelled"), None)
+Event = dict[str, Any]
+Basis = tuple[str, ...]
 
-    cost_basis, cost = _cost(events)
-    lane, cost = _lane(registrations, cost)
 
-    # Turns: model calls whose usage is declared on a record. One call can leave several records with the same usage
-    # (the items after a repair call's first are refused ``limit``); adjacent records with identical usage are one call.
+def _facts(events: list[Event], key: str) -> list[tuple[Event, Event]]:
+    """Each event carrying a verified host fact under ``key``, with that fact's value."""
+    return [(e, f) for e, f in ((e, fact(e, key)) for e in events) if f is not None]
+
+
+def _call_usage(event: Event) -> tuple[dict[str, Any] | None, int]:
+    """The model usage one record declares and the calls it stands for (``harness_turns`` for a registration)."""
+    signal = event["body"].get("signal")
+    if event["kind"] == "candidate_registered" and isinstance(signal, dict):
+        return _usage(signal.get("model_usage")), _harness_turns(signal)
+    refused = fact(event, PROPOSAL_REFUSED)
+    return (_usage(refused.get("model_usage")) if refused is not None else None), 1
+
+
+def _declares_usage(event: Event) -> bool:
+    signal = event["body"].get("signal")
+    return isinstance(signal, dict) and bool(_usage(signal.get("model_usage")))
+
+
+def _turns(events: list[Event], registrations: list[Event]) -> Metric:
+    """Model calls whose usage is declared on a record. One call can leave several records with the same usage (the
+    items after a repair call's first are refused ``limit``); adjacent records with identical usage are one call."""
     calls, previous, count = [], None, 0
     for event in events:
         critic_usage = fact(event, critic.USAGE_KEY)
@@ -291,59 +305,71 @@ def _thread(case_id: str, events: list[dict], contracts) -> WorkItemMetrics:
             count += 1
             previous = None
             continue
-        usage, refused, turns = None, fact(event, PROPOSAL_REFUSED), 1
-        if event["kind"] == "candidate_registered" and isinstance(event["body"].get("signal"), dict):
-            usage = _usage(event["body"]["signal"].get("model_usage"))
-            turns = _harness_turns(event["body"]["signal"])
-        elif refused is not None:
-            usage = _usage(refused.get("model_usage"))
+        usage, turns = _call_usage(event)
         if usage is not None and usage != previous:
             calls.append(event["hash"])
             count += turns
         previous = usage
-    blind = [e["hash"] for e in registrations
-             if not (isinstance(e["body"].get("signal"), dict) and _usage(e["body"]["signal"].get("model_usage")))]
-    if blind or not calls:
-        turns = Metric(None, tuple(blind), "a registration carries no declared usage: its calls were outside the host"
-                       if blind else "no model call is recorded")
-    else:
-        turns = Metric(count, tuple(calls), "host-recorded calls with declared usage (a harness run counts its "
-                                            "declared harness_turns), critic calls included")
+    blind = [e["hash"] for e in registrations if not _declares_usage(e)]
+    if blind:
+        return Metric(None, tuple(blind), "a registration carries no declared usage: its calls were outside the host")
+    if not calls:
+        return Metric(None, (), "no model call is recorded")
+    return Metric(count, tuple(calls), "host-recorded calls with declared usage (a harness run counts its "
+                                       "declared harness_turns), critic calls included")
 
-    # Opened and delivered.
+
+def _pull_request(event: Event) -> dict[str, Any] | None:
+    """The GitHub destination record an effect output or a verified reconciliation proof carries, or None."""
+    body = event["body"]
+    found = None
+    if event["kind"] == "effect_succeeded":
+        found = body.get("output")
+    elif event["kind"] == "reconciled" and body.get("success") is True:
+        proof = body.get("proof")
+        found = proof if isinstance(proof, dict) and proof.get("verified") is True else None
+    if not isinstance(found, dict) or not found.get("external_id"):
+        return None
+    return found if str(found.get("destination") or "").startswith("github:") else None
+
+
+def _opened(events: list[Event]) -> tuple[Event | None, str | None]:
+    """The last event that opened a pull request, and that pull request's number."""
     opened_event, number = None, None
     for event in events:
-        output = event["body"].get("output") if event["kind"] == "effect_succeeded" else None
-        proof = event["body"].get("proof") if event["kind"] == "reconciled" and event["body"].get("success") is True else None
-        found = output if isinstance(output, dict) else proof if isinstance(proof, dict) and proof.get("verified") is True else None
-        if found and str(found.get("destination") or "").startswith("github:") and found.get("external_id"):
+        found = _pull_request(event)
+        if found is not None:
             opened_event, number = event, str(found["external_id"])
-    opened = Metric(opened_event is not None, (opened_event["hash"],) if opened_event else (),
-                    f"pull request #{number}" if number else "no pull request opened")
-    merged = next(((e, f) for e, f in ((e, fact(e, PR_MERGED)) for e in events)
-                   if f is not None and (number is None or str(f.get("number")) == number)), None)
-    closed = [(e, f) for e, f in ((e, fact(e, PR_CLOSED)) for e in events)
-              if f is not None and number is not None and str(f.get("number")) == number]
+    return opened_event, number
+
+
+def _delivered(events: list[Event], opened: tuple[Event | None, str | None],
+               merged: tuple[Event, Event] | None) -> Metric:
+    opened_event, number = opened
+    cancel = next((e for e in events if e["kind"] == "case_cancelled"), None)
+    closed = [(e, f) for e, f in _facts(events, PR_CLOSED) if number is not None and str(f.get("number")) == number]
     if merged is not None:
-        delivered = Metric(True, (merged[0]["hash"],), f"merged {merged[1].get('merged_at')}")
-    elif cancel is not None:
-        delivered = Metric(False, (cancel["hash"],), "cancelled")
-    elif closed:
-        delivered = Metric(False, (closed[-1][0]["hash"],), f"closed unmerged {closed[-1][1].get('closed_at')}")
-    elif opened_event is None:
-        delivered = Metric(False, (), "no pull request opened")
-    else:
-        delivered = Metric(None, (opened_event["hash"],), "pull request open; no pr_merged fact in the record")
+        return Metric(True, (merged[0]["hash"],), f"merged {merged[1].get('merged_at')}")
+    if cancel is not None:
+        return Metric(False, (cancel["hash"],), "cancelled")
+    if closed:
+        return Metric(False, (closed[-1][0]["hash"],), f"closed unmerged {closed[-1][1].get('closed_at')}")
+    if opened_event is None:
+        return Metric(False, (), "no pull request opened")
+    return Metric(None, (opened_event["hash"],), "pull request open; no pr_merged fact in the record")
 
+
+def _agent_time(created: Event | None, merged: tuple[Event, Event] | None) -> Metric:
     merged_at = parse_time(merged[1].get("merged_at")) if merged is not None else None
-    if merged_at is not None and created is not None:
-        agent_time = Metric(round((merged_at - as_seconds(created["at"])) / 3600, 3), (created["hash"], merged[0]["hash"]),
-                            "case_created to merge, human review time included")
-    else:
-        agent_time = Metric(None, (created["hash"],) if created else (),
-                            "no pr_merged fact" if merged is None else "merged_at unreadable")
+    if merged is None or merged_at is None or created is None:
+        return Metric(None, (created["hash"],) if created else (),
+                      "no pr_merged fact" if merged is None else "merged_at unreadable")
+    return Metric(round((merged_at - as_seconds(created["at"])) / 3600, 3), (created["hash"], merged[0]["hash"]),
+                  "case_created to merge, human review time included")
 
-    # Fix rounds: a registration after a failed evaluation, each failed evaluation counted once.
+
+def _fix_rounds(events: list[Event], required: list[str] | None) -> Metric:
+    """A registration after a failed evaluation, each failed evaluation counted once."""
     rounds, failed_eval = [], None
     for event in events:
         if event["kind"] == "candidate_evaluated":
@@ -351,112 +377,156 @@ def _thread(case_id: str, events: list[dict], contracts) -> WorkItemMetrics:
         elif event["kind"] == "candidate_registered" and failed_eval is not None:
             rounds += [failed_eval["hash"], event["hash"]]
             failed_eval = None
-    fix_rounds = Metric(len(rounds) // 2, tuple(rounds), "registrations after a failed evaluation")
+    return Metric(len(rounds) // 2, tuple(rounds), "registrations after a failed evaluation")
 
-    def lookups(keys: tuple[str, ...], label: str) -> Metric:
-        total, basis, missing = 0, [], []
-        for event in registrations:
-            signal = event["body"].get("signal")
-            tools = signal.get("tool_usage") if isinstance(signal, dict) else None
-            counts = [_count(tools.get(k)) for k in keys] if isinstance(tools, dict) else []
-            if not any(c is not None for c in counts):
-                missing.append(event["hash"])
-                continue
-            total += sum(c for c in counts if c is not None)
-            basis.append(event["hash"])
-        if missing or not registrations:
-            return Metric(None, tuple(missing), f"{label} not declared by the adapter" if missing else "no registration")
-        return Metric(total, tuple(basis), f"{label} declared by the adapter (signal.tool_usage)")
 
-    web = lookups(("web_search", "web_fetch"), "web_search and web_fetch")
-    # GitHits through the API client: the host journaled one lookup fact per authentic client record; a readiness
-    # check's (``githits.doctor``) is never a lookup. The count is exact only while launcher calls and records agree:
-    # a launcher call the guard passed that left no record (``signal.githits.mismatch``) may or may not have reached
-    # GitHits, and so may a record no guarded launcher call stands behind (``guard: unguarded``); the record cannot
-    # say, so the count is unknown.
-    client = [(e, f) for e, f in ((e, fact(e, LOOKUP)) for e in events)
-              if f is not None and isinstance(f.get("tool"), str) and f["tool"].startswith(CLIENT_LOOKUP)]
+def _tool_counts(event: Event, keys: tuple[str, ...]) -> list[int]:
+    """The adapter-declared ``signal.tool_usage`` counts under ``keys``; empty when none is declared."""
+    signal = event["body"].get("signal")
+    tools = signal.get("tool_usage") if isinstance(signal, dict) else None
+    counts = [_count(tools.get(k)) for k in keys] if isinstance(tools, dict) else []
+    return [c for c in counts if c is not None]
+
+
+def _declared_lookups(registrations: list[Event], keys: tuple[str, ...], label: str) -> Metric:
+    if not registrations:
+        return Metric(None, (), "no registration")
+    missing = [e["hash"] for e in registrations if not _tool_counts(e, keys)]
+    if missing:
+        return Metric(None, tuple(missing), f"{label} not declared by the adapter")
+    return Metric(sum(sum(_tool_counts(e, keys)) for e in registrations), tuple(e["hash"] for e in registrations),
+                  f"{label} declared by the adapter (signal.tool_usage)")
+
+
+def _githits_lookups(events: list[Event], registrations: list[Event]) -> Metric:
+    """GitHits through the API client: the host journaled one lookup fact per authentic client record; a readiness
+    check's (``githits.doctor``) is never a lookup. The count is exact only while launcher calls and records agree:
+    a launcher call the guard passed that left no record (``signal.githits.mismatch``) may or may not have reached
+    GitHits, and so may a record no guarded launcher call stands behind (``guard: unguarded``); the record cannot
+    say, so the count is unknown."""
+    lookups = _facts(events, LOOKUP)
+    client = [(e, f) for e, f in lookups if isinstance(f.get("tool"), str) and f["tool"].startswith(CLIENT_LOOKUP)]
     counted = [(e, f) for e, f in client if f["tool"] not in (CLIENT_DOCTOR, CLIENT_UNRECORDED)]
-    mcp = [(e, f) for e, f in ((e, fact(e, LOOKUP)) for e in events)
-           if f is not None and str(f.get("tool", "")).startswith("mcp__githits__")]
+    mcp = [(e, f) for e, f in lookups if str(f.get("tool", "")).startswith("mcp__githits__")]
     synthetic = [e for e, f in client if f["tool"] == CLIENT_UNRECORDED]
     gaps = [e for e in registrations if _githits_mismatch(e["body"].get("signal"))]
     unguarded = [e for e, f in counted if f.get("guard") != "pass"]
-    if gaps or unguarded or synthetic:
-        why = ([f"{len(gaps)} call(s) report launcher calls the query guard passed that left no GitHits client record "
-                "(signal.githits.mismatch)"] if gaps else []) + (
-               [f"{len(unguarded)} GitHits client record(s) had no guarded launcher call behind them (guard "
-                "unguarded)"] if unguarded else []) + (
-               [f"{len(synthetic)} synthetic unrecorded lookup fact(s)"] if synthetic else [])
-        githits = Metric(None, tuple(e["hash"] for e in gaps + unguarded + synthetic), "; ".join(why)
-                         + f": the record cannot say whether they reached GitHits ({len(counted)} recorded)")
-    elif client:
-        githits = Metric(len(counted) + len(mcp), tuple(e["hash"] for e, _f in counted + mcp),
-                         "host-observed: authentic GitHits client records and MCP attempts (doctor excluded)")
-    else:
-        githits = lookups(("githits",), "githits")
+    why = ([f"{len(gaps)} call(s) report launcher calls the query guard passed that left no GitHits client record "
+            "(signal.githits.mismatch)"] if gaps else []) + (
+           [f"{len(unguarded)} GitHits client record(s) had no guarded launcher call behind them (guard "
+            "unguarded)"] if unguarded else []) + (
+           [f"{len(synthetic)} synthetic unrecorded lookup fact(s)"] if synthetic else [])
+    if why:
+        return Metric(None, tuple(e["hash"] for e in gaps + unguarded + synthetic), "; ".join(why)
+                      + f": the record cannot say whether they reached GitHits ({len(counted)} recorded)")
+    if client:
+        return Metric(len(counted) + len(mcp), tuple(e["hash"] for e, _f in counted + mcp),
+                      "host-observed: authentic GitHits client records and MCP attempts (doctor excluded)")
+    return _declared_lookups(registrations, ("githits",), "githits")
 
-    # Lookups the host's query guard blocked: ``lookup`` facts whose ``guard`` names a rule.
-    seen = [(e, f) for e, f in ((e, fact(e, LOOKUP)) for e in events) if f is not None]
-    if any(not isinstance(f.get("guard"), str) for _e, f in seen):
-        blocked = Metric(None, tuple(e["hash"] for e, f in seen if not isinstance(f.get("guard"), str)),
-                         "a lookup was recorded without a query guard decision")
-    elif seen:
+
+def _blocked(events: list[Event], web: Metric, githits: Metric) -> Metric:
+    """Lookups the host's query guard blocked: ``lookup`` facts whose ``guard`` names a rule."""
+    seen = _facts(events, LOOKUP)
+    undecided = tuple(e["hash"] for e, f in seen if not isinstance(f.get("guard"), str))
+    if undecided:
+        return Metric(None, undecided, "a lookup was recorded without a query guard decision")
+    if seen:
         hits = [e["hash"] for e, f in seen if f["guard"] not in ("pass", "unguarded")]
-        blocked = Metric(len(hits), tuple(hits), "lookup facts whose query guard decision is a rule")
-    elif web.value == 0 and githits.value == 0:
-        blocked = Metric(0, (), "no lookups")
-    else:
-        blocked = Metric(None, (), "no lookup facts in the record")
+        return Metric(len(hits), tuple(hits), "lookup facts whose query guard decision is a rule")
+    if web.value == 0 and githits.value == 0:
+        return Metric(0, (), "no lookups")
+    return Metric(None, (), "no lookup facts in the record")
 
-    # Review rejections: the critic in the record, then recorded verdicts.
+
+def _critic_rejects(events: list[Event], event: Event, check: object) -> bool:
+    """A critic check that did not pass, or passed with an observation counting a high finding."""
+    if not isinstance(check, dict) or not critic.is_critic(check.get("name")):
+        return False
+    if check.get("state") in _FAILED:
+        return True
+    if check.get("state") != "passed":
+        return False
+    seen = critic.observation(events, event["body"].get("candidate"), check["name"], check.get("output_digest"))
+    return bool(seen and (seen.get("counts") or {}).get("high", 0) > 0)
+
+
+def _review_rejects(event: Event) -> bool:
+    review, pr_review = fact(event, REVIEW), fact(event, PR_REVIEW)
+    return bool((review and review.get("verdict") == "fail")
+                or (pr_review and pr_review.get("state") == "changes_requested"))
+
+
+def _review_rejections(events: list[Event]) -> Metric:
+    """The critic in the record, then recorded verdicts."""
     rejections = []
     for event in events:
         if event["kind"] == "candidate_evaluated":
-            for check in event["body"].get("checks") or []:
-                if not isinstance(check, dict) or not critic.is_critic(check.get("name")):
-                    continue
-                if check.get("state") in _FAILED:
-                    rejections.append(event["hash"])
-                elif check.get("state") == "passed":
-                    seen = critic.observation(events, event["body"].get("candidate"), check["name"], check.get("output_digest"))
-                    if seen and (seen.get("counts") or {}).get("high", 0) > 0:
-                        rejections.append(event["hash"])
-        review, pr_review = fact(event, REVIEW), fact(event, PR_REVIEW)
-        if (review and review.get("verdict") == "fail") or (pr_review and pr_review.get("state") == "changes_requested"):
+            rejections += [event["hash"] for check in event["body"].get("checks") or []
+                           if _critic_rejects(events, event, check)]
+        if _review_rejects(event):
             rejections.append(event["hash"])
-    review_rejections = Metric(len(rejections), tuple(rejections),
-                               "critic checks not passed or with a high finding, review fail, changes requested")
+    return Metric(len(rejections), tuple(rejections),
+                  "critic checks not passed or with a high finding, review fail, changes requested")
 
-    # Human interventions: facts first, then acts by a person that no fact names.
-    facts = [(e, f) for e, f in ((e, fact(e, HUMAN_INTERVENTION)) for e in events) if f is not None]
+
+def _person_act(event: Event, agents: set[str], named: set[Any]) -> bool:
+    """An act by a person (not the host or the unattended runner) that no intervention fact names."""
+    act = event["body"]
+    if event["kind"] not in _PERSON_ACTS or not isinstance(act.get("actor"), str) or act["actor"] in agents:
+        return False
+    return (act.get("id") if event["kind"] == "proposed" else act.get("proposal_id")) not in named
+
+
+def _interventions(events: list[Event], agents: set[str]) -> Metric:
+    """Facts first, then acts by a person that no fact names."""
+    facts = _facts(events, HUMAN_INTERVENTION)
     named = {f.get("proposal") for _e, f in facts if f.get("proposal")}
-    acts = []
-    for event in events:
-        act = event["body"]
-        if event["kind"] in _PERSON_ACTS and isinstance(act.get("actor"), str) and act["actor"] not in agents:
-            if (act.get("id") if event["kind"] == "proposed" else act.get("proposal_id")) not in named:
-                acts.append(event["hash"])
-    interventions = Metric(len(facts) + len(acts), tuple([e["hash"] for e, _f in facts] + acts),
-                           "human_intervention facts and acts by an actor other than the host and the unattended runner")
+    acts = [e["hash"] for e in events if _person_act(e, agents, named)]
+    return Metric(len(facts) + len(acts), tuple([e["hash"] for e, _f in facts] + acts),
+                  "human_intervention facts and acts by an actor other than the host and the unattended runner")
 
+
+def _runner(events: list[Event]) -> object:
+    """Who the first ``unattended`` fact says ran the thread unattended (None when no fact says so)."""
+    return next((f.get("by") for f in (fact(e, UNATTENDED) for e in events) if f and f.get("unattended") is True), None)
+
+
+def _thread(case_id: str, events: list[Event], contracts: Mapping[Any, Any] | None) -> WorkItemMetrics:
+    created = next((e for e in events if e["kind"] == "case_created"), None)
+    body: Event = created["body"] if created else {}
+    inputs: Event = body["inputs"] if isinstance(body.get("inputs"), dict) else {}
+    contract = body.get("contract")
+    runner = _runner(events)
+    registrations = [e for e in events if e["kind"] == "candidate_registered" and e["body"].get("operator") != "migration"]
+    cost_basis, cost = _cost(events)
+    lane, cost = _lane(registrations, cost)
+    opened_event, number = _opened(events)
+    merged = next(((e, f) for e, f in _facts(events, PR_MERGED) if number is None or str(f.get("number")) == number),
+                  None)
+    web = _declared_lookups(registrations, ("web_search", "web_fetch"), "web_search and web_fetch")
+    githits = _githits_lookups(events, registrations)
     return WorkItemMetrics(
         thread=case_id, contract=f"{contract[0]}.v{contract[1]}" if isinstance(contract, list) and len(contract) == 2 else None,
         act_class=inputs.get("act_class"), started_at=created["at"] if created else None,
-        unattended=runner is not None, cancelled=cancel is not None, pull_request=number, cost_basis=cost_basis, lane=lane,
-        opened=opened, cost=cost, turns=turns, agent_time=agent_time, fix_rounds=fix_rounds, web_lookups=web,
-        githits_lookups=githits, delivered=delivered, review_rejections=review_rejections,
-        human_interventions=interventions,
-        lookups_blocked=blocked)
+        unattended=runner is not None, cancelled=any(e["kind"] == "case_cancelled" for e in events),
+        pull_request=number, cost_basis=cost_basis, lane=lane,
+        opened=Metric(opened_event is not None, (opened_event["hash"],) if opened_event else (),
+                      f"pull request #{number}" if number else "no pull request opened"),
+        cost=cost, turns=_turns(events, registrations), agent_time=_agent_time(created, merged),
+        fix_rounds=_fix_rounds(events, _required(contracts, contract)), web_lookups=web, githits_lookups=githits,
+        delivered=_delivered(events, (opened_event, number), merged), review_rejections=_review_rejections(events),
+        human_interventions=_interventions(events, {HOST} | ({runner} if isinstance(runner, str) else set())),
+        lookups_blocked=_blocked(events, web, githits))
 
 
-def work_items(events: Iterable[dict], contracts: Mapping | None = None) -> list[WorkItemMetrics]:
+def work_items(events: Iterable[dict[str, Any]], contracts: Mapping[Any, Any] | None = None) -> list[WorkItemMetrics]:
     """One ``WorkItemMetrics`` per thread in ``events``, in order of first appearance. Pure.
 
     ``contracts`` optionally maps ``(contract_id, version)`` (or ``"id.vN"``) to the contract document, so a fix round
     is judged on the contract's required checks; without it every recorded check counts as required.
     """
-    threads: dict[str, list[dict]] = {}
+    threads: dict[str, list[dict[str, Any]]] = {}
     for event in events:
         threads.setdefault(event["case_id"], []).append(event)
     return [_thread(case_id, sorted(found, key=lambda e: e["seq"]), contracts) for case_id, found in threads.items()]
@@ -474,10 +544,10 @@ def since(items: Iterable[WorkItemMetrics], start: str | float | None) -> list[W
     return [i for i in items if i.started_at is not None and as_seconds(i.started_at) >= bound]
 
 
-def summary(items: Iterable[WorkItemMetrics], since_: str | float | None = None) -> dict:
+def summary(items: Iterable[WorkItemMetrics], since_: str | float | None = None) -> dict[str, Any]:
     """Counts, means and medians over known values, the unknowns counted beside them, and the delivered rate."""
     items = since(items, since_)
-    rows: dict[str, dict] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for name in METRICS:
         if name == "delivered":
             continue
@@ -520,7 +590,7 @@ def table_rows(items: Iterable[WorkItemMetrics]) -> list[list[str]]:
                      f"{_cell(i.cost, money=True)} ({i.cost_basis}{', ' + i.lane if i.lane else ''})", _cell(i.turns),
                      _cell(i.agent_time),
                      _cell(i.fix_rounds), _cell(i.web_lookups), _cell(i.githits_lookups),
-                     ("#" + i.pull_request) if i.opened.value else "no", _cell(i.delivered),
+                     f"#{i.pull_request}" if i.opened.value else "no", _cell(i.delivered),
                      _cell(i.review_rejections), _cell(i.human_interventions)])
     return rows
 
@@ -550,7 +620,7 @@ def incomplete(items: Iterable[WorkItemMetrics]) -> list[tuple[str, list[str]]]:
 
 # The facts the host writes for this suite. Their shapes live here so the writer (build) and the reader agree.
 
-def _text(value, limit: int, what: str) -> str:
+def _text(value: object, limit: int, what: str) -> str:
     if value is None:
         return ""
     if not isinstance(value, str) or len(value) > limit or not value.isprintable():
@@ -560,7 +630,7 @@ def _text(value, limit: int, what: str) -> str:
     return value
 
 
-def intervention_value(kind: str, by: str, at: str, note: str | None = None, proposal: str | None = None) -> dict:
+def intervention_value(kind: str, by: str, at: str, note: str | None = None, proposal: str | None = None) -> dict[str, Any]:
     """``human_intervention``: ``{kind, by, at, note}`` and, for an act on a proposal, its id."""
     if kind not in INTERVENTION_KINDS:
         raise ValueError("kind must be one of " + ", ".join(INTERVENTION_KINDS))
@@ -573,7 +643,7 @@ def intervention_value(kind: str, by: str, at: str, note: str | None = None, pro
 
 
 def review_value(verdict: str, reviewer: str, revision: str, by: str, at: str, findings_high: int | None = None,
-                 url: str | None = None) -> dict:
+                 url: str | None = None) -> dict[str, Any]:
     """``review``: a verifier's verdict on one revision, ``{verdict, reviewer, revision, findings_high, comment_url, by, at}``."""
     if verdict not in VERDICTS:
         raise ValueError("verdict must be pass or fail")

@@ -4,10 +4,9 @@ A cell has one database. Admission does not import this module. SQLite is the
 local appliance. PostgreSQL is the managed cell. Both execute the same
 statements; only the connection and a few dialect spellings differ.
 
-``CaseStore``, ``EventStore``, ``ContractStore``, ``PolicyStore``,
-``ActionRegistry``, ``SourceRegistry``, and ``ReservationStore`` are the
-persistence seams. ``Work`` is the runtime that calls them. An in-memory case
-store remains ``syberlabs.Session``.
+``Work`` (``syberwork.core``) runs its statements through ``open_store``'s
+connection; ``ReservationStore`` holds the economic reservation statements. An
+in-memory case store remains ``syberlabs.Session``.
 """
 
 from __future__ import annotations
@@ -435,140 +434,6 @@ def migrate(store) -> list[str]:
     finally:
         if store.dialect == "postgres":
             store.execute("SELECT pg_advisory_unlock(?)", (_MIGRATION_LOCK,))
-
-
-class ContractStore:
-    """Immutable contract documents."""
-
-    def __init__(self, store):
-        self.store = store
-
-    def get(self, contract_id: str, version: int):
-        return self.store.execute(
-            "SELECT body FROM contracts WHERE id=? AND version=?",
-            (contract_id, version),
-        ).fetchone()
-
-    def list_all(self) -> list:
-        return self.store.execute("SELECT id, version, body FROM contracts ORDER BY id, version").fetchall()
-
-    def insert_new(self, contract_id: str, version: int, body: str) -> None:
-        self.store.execute(
-            "INSERT OR IGNORE INTO contracts VALUES (?,?,?)",
-            (contract_id, version, body),
-        )
-
-
-class PolicyStore:
-    def __init__(self, store):
-        self.store = store
-
-    def max_version(self):
-        return self.store.execute("SELECT max(version) AS v FROM policies").fetchone()["v"]
-
-    def get(self, version: int):
-        return self.store.execute("SELECT body FROM policies WHERE version=?", (version,)).fetchone()
-
-    def latest(self):
-        return self.store.execute("SELECT body FROM policies ORDER BY version DESC LIMIT 1").fetchone()
-
-    def bodies(self) -> list:
-        return self.store.execute("SELECT body FROM policies").fetchall()
-
-    def list_all(self) -> list:
-        return self.store.execute("SELECT version, body FROM policies ORDER BY version").fetchall()
-
-    def insert_new(self, version: int, body: str) -> None:
-        self.store.execute("INSERT OR IGNORE INTO policies VALUES (?,?)", (version, body))
-
-
-class ActionRegistry:
-    def __init__(self, store):
-        self.store = store
-
-    def get(self, name: str):
-        return self.store.execute("SELECT body FROM actions WHERE name=?", (name,)).fetchone()
-
-    def names(self) -> set[str]:
-        return {row["name"] for row in self.store.execute("SELECT name FROM actions")}
-
-    def documents(self) -> dict:
-        return {row["name"]: row["body"] for row in self.store.execute("SELECT name, body FROM actions")}
-
-    def insert_new(self, name: str, body: str) -> None:
-        self.store.execute("INSERT OR IGNORE INTO actions VALUES (?,?)", (name, body))
-
-
-class SourceRegistry:
-    def __init__(self, store):
-        self.store = store
-
-    def get(self, name: str):
-        return self.store.execute("SELECT body FROM sources WHERE name=?", (name,)).fetchone()
-
-    def documents(self) -> dict:
-        return {row["name"]: row["body"] for row in self.store.execute("SELECT name, body FROM sources")}
-
-    def insert_new(self, name: str, body: str) -> None:
-        self.store.execute("INSERT OR IGNORE INTO sources VALUES (?,?)", (name, body))
-
-
-class CaseStore:
-    def __init__(self, store):
-        self.store = store
-
-    def get(self, case_id: str):
-        return self.store.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
-
-    def insert(self, case_id: str, contract_id: str, version: int, inputs: str, created: float) -> None:
-        self.store.execute(
-            "INSERT INTO cases VALUES (?,?,?,?,?)",
-            (case_id, contract_id, version, inputs, created),
-        )
-
-    def list_all(self) -> list:
-        return self.store.execute("SELECT * FROM cases ORDER BY created DESC").fetchall()
-
-
-class EventStore:
-    def __init__(self, store):
-        self.store = store
-
-    def previous(self, case_id: str):
-        return self.store.execute(
-            "SELECT seq, hash FROM events WHERE case_id=? ORDER BY seq DESC LIMIT 1",
-            (case_id,),
-        ).fetchone()
-
-    def append(self, case_id: str, seq: int, kind: str, body: str, at, previous: str, digest: str, at_json: str) -> None:
-        self.store.execute(
-            "INSERT INTO events (case_id, seq, kind, body, at, previous, hash, at_json) VALUES (?,?,?,?,?,?,?,?)",
-            (case_id, seq, kind, body, at, previous, digest, at_json),
-        )
-
-    def append_side(self, case_id: str, seq: int, jcs: str | None, rule: str | None) -> None:
-        self.store.execute(
-            "INSERT INTO event_side VALUES (?,?,?,?)",
-            (case_id, seq, jcs, rule),
-        )
-
-    def read(self, case_id: str) -> list:
-        return self.store.execute(
-            "SELECT case_id, seq, kind, body, at, previous, hash, at_json FROM events WHERE case_id=? ORDER BY seq",
-            (case_id,),
-        ).fetchall()
-
-    def side(self, case_id: str) -> list:
-        return self.store.execute(
-            "SELECT seq, jcs, rule FROM event_side WHERE case_id=? ORDER BY seq",
-            (case_id,),
-        ).fetchall()
-
-    def side_digests(self, case_id: str) -> dict:
-        return {
-            row["seq"]: row["jcs"]
-            for row in self.store.execute("SELECT seq, jcs FROM event_side WHERE case_id=?", (case_id,))
-        }
 
 
 class ReservationStore:

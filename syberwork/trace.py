@@ -18,7 +18,7 @@ class TraceLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
 
-    def record(self, name: str, **fields) -> None:
+    def record(self, name: str, **fields: object) -> None:
         row = {"name": name, "at": time.time(), **fields}
         line = json.dumps(row, separators=(",", ":"), default=str) + "\n"
         with self._lock:

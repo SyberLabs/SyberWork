@@ -39,7 +39,7 @@ from syberlabs.checks import _stop
 from syberlabs.errors import Rejected
 from syberlabs.gitspace import Repo
 from syberlabs.session import NoWrite
-from syberlabs.targets import credentialed_opener, guard_request, trusted_origin
+from syberlabs.targets import NoRedirect, credentialed_opener, guard_request, trusted_origin
 
 EFFECTS = ("git_push", "github_pull_request", "command", "intervention")
 _REMOTE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -49,12 +49,7 @@ _ENV = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 MAX_OUTPUT = 65_536
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-HTTP = credentialed_opener(_NoRedirect)
+HTTP = credentialed_opener(NoRedirect)
 
 
 def _line(value) -> str:
