@@ -167,11 +167,11 @@ MAX_NAMES = 8                 # test names listed in one finding; the claim coun
 MAX_WEAKENED_FINDINGS = 40
 # The secret-added rule. The first pattern is ``syberlabs._patterns.SECRET``, copied because this file runs alone, by
 # its path; tests/test_critic.py keeps the two equal.
-SECRET = re.compile(r"(ghp_|gho_|ghs_|github_pat_|sk-ant-|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_\-]{8,}")
-PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
-KEY_MATERIAL = re.compile(r"[A-Za-z0-9+/]{40,}")  # a line of a key's base64 body
+PREFIX_SHAPE = re.compile(r"(ghp_|gho_|ghs_|github_pat_|sk-ant-|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_\-]{8,}")
+PEM_HEADER_SHAPE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+PEM_BODY_SHAPE = re.compile(r"[A-Za-z0-9+/]{40,}")  # a line of a key's base64 body
 GENERATED_LENGTH = 20         # a generated key is at least this long after its prefix, and mixes the two cases
-MAX_SECRET_FINDINGS = 20
+MAX_EXPOSURE_FINDINGS = 20
 
 
 def _in_scope(scope: dict, path: str) -> bool:
@@ -670,14 +670,14 @@ def _generated(body: str) -> bool:
     return len(body) >= GENERATED_LENGTH and any(c.islower() for c in body) and any(c.isupper() for c in body)
 
 
-def secret_shapes(text: str) -> dict:
+def exposure_shapes(text: str) -> dict:
     """``{shape: looks generated?}`` for the credential shapes in ``text``, named and never quoted: a key prefix
     that is not glued to a preceding letter or digit (the rule of ``syberlabs._patterns.credential_prefixes``),
     and ``private_key`` for a PEM header, which looks generated when key material follows it on the line."""
     found: dict = {}
     position = 0
     while True:
-        match = SECRET.search(text, position)
+        match = PREFIX_SHAPE.search(text, position)
         if match is None:
             break
         if match.start() == 0 or not text[match.start() - 1].isalnum():
@@ -686,13 +686,14 @@ def secret_shapes(text: str) -> dict:
             position = match.end()
         else:
             position = match.start() + 1
-    header = PRIVATE_KEY.search(text)
+    header = PEM_HEADER_SHAPE.search(text)
     if header:
-        found["private_key"] = bool(KEY_MATERIAL.search(text, header.end()))
+        found["private_key"] = bool(PEM_BODY_SHAPE.search(text, header.end()))
     return dict(sorted(found.items()))
 
 
-def secret_findings(added: dict) -> list:
+# A finding holds the shape of a credential and its line, never the value.
+def exposure_findings(added: dict) -> list:
     """Findings for added lines that hold the shape of a credential: high when the value looks generated (or a
     private-key header is followed by key material, on its line or the next added one), low when it has the shape
     and looks typed by hand, which is what a fixture looks like. The claim names the shape; the value is never
@@ -700,10 +701,10 @@ def secret_findings(added: dict) -> list:
     found = []
     for path in sorted(added):
         for number in sorted(added[path]):
-            shapes = secret_shapes(added[path][number])
+            shapes = exposure_shapes(added[path][number])
             if not shapes:
                 continue
-            if shapes.get("private_key") is False and KEY_MATERIAL.search(added[path].get(number + 1, "")):
+            if shapes.get("private_key") is False and PEM_BODY_SHAPE.search(added[path].get(number + 1, "")):
                 shapes["private_key"] = True
             if any(shapes.values()):
                 severity, looks = "high", "a value in the shape of a credential that looks generated"
@@ -991,11 +992,11 @@ def review(request: dict, *, block_weakened: bool = False) -> dict:
     integrity += compiled_findings(request, [p for p in changed if p.endswith(PYTHON_COMPILED)])
     findings += integrity[:MAX_INTEGRITY_FINDINGS]
     added = _added_lines(request)
-    secrets = secret_findings({path: lines for path, lines in added.items() if path in changed})
+    exposures = exposure_findings({path: lines for path, lines in added.items() if path in changed})
     # High first, so that lines which look like fixtures cannot push a generated key past the limit; sorted() is
     # stable, so file and line order is kept within each severity.
-    secrets = sorted(secrets, key=lambda finding: finding["severity"] != "high")
-    findings += secrets[:MAX_SECRET_FINDINGS]
+    exposures = sorted(exposures, key=lambda finding: finding["severity"] != "high")
+    findings += exposures[:MAX_EXPOSURE_FINDINGS]
     severity = "high" if block_weakened else "medium"
     before, after, compared = _test_sides(request, [p for p in changed if is_test_code(p)])
     weakened = weakened_findings(before, after, severity)
@@ -1005,8 +1006,8 @@ def review(request: dict, *, block_weakened: bool = False) -> dict:
                else f"no findings over {len(changed)} changed path(s)")
     if len(integrity) > MAX_INTEGRITY_FINDINGS:
         summary += f"; {len(integrity) - MAX_INTEGRITY_FINDINGS} more test-integrity finding(s) not listed"
-    if len(secrets) > MAX_SECRET_FINDINGS:
-        summary += f"; {len(secrets) - MAX_SECRET_FINDINGS} more secret-added finding(s) not listed"
+    if len(exposures) > MAX_EXPOSURE_FINDINGS:
+        summary += f"; {len(exposures) - MAX_EXPOSURE_FINDINGS} more secret-added finding(s) not listed"
     if len(weakened) > MAX_WEAKENED_FINDINGS:
         summary += f"; {len(weakened) - MAX_WEAKENED_FINDINGS} more test-weakened finding(s) not listed"
     if not compared:

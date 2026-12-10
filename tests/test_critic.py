@@ -739,13 +739,13 @@ class SecretAdded(unittest.TestCase):
 
     def test_the_pattern_is_the_one_the_package_shares(self):
         from syberlabs import _patterns
-        self.assertEqual(critic_rules.SECRET.pattern, _patterns.SECRET.pattern)
+        self.assertEqual(critic_rules.PREFIX_SHAPE.pattern, _patterns.SECRET.pattern)
         samples = (f"token {TOKEN}", f"task-{TOKEN}", "a task-list and a risk-assessment", "key_sk-ant-" + "api03-abcdefgh1234",
                    "xoxb-" + "1234567890-abc", "AKIA" + "ABCDEFGHIJKLMNOP", "sk-short", "", f"{TOKEN} and gho_" + "zyxwvutsrq")
         for text in samples:
             with self.subTest(text=text[:12]):
-                self.assertEqual(list(critic_rules.secret_shapes(text)), sorted(set(_patterns.credential_prefixes(text))))
-        self.assertEqual(critic_rules.secret_shapes(f"{PEM_HEADER} and {TOKEN}"), {"ghp_": True, "private_key": False})
+                self.assertEqual(list(critic_rules.exposure_shapes(text)), sorted(set(_patterns.credential_prefixes(text))))
+        self.assertEqual(critic_rules.exposure_shapes(f"{PEM_HEADER} and {TOKEN}"), {"ghp_": True, "private_key": False})
 
     def test_a_value_that_looks_generated_is_told_from_one_typed_by_hand(self):
         generated = (TOKEN, "sk-ant-" + "api03-QwErTyUiOpAsDfGhJkLzXc", "xoxb-" + "123456789012-AbCdEfGhIjKl", "gho_" + "abcdefghijKLMNOPQRST",
@@ -754,9 +754,9 @@ class SecretAdded(unittest.TestCase):
                  "ghp_" + "A1b2C3d4E5", "sk-" + "FAKEFAKEFAKEFAKEFAKE1234", PEM_HEADER, f"{PEM_HEADER} MIIB",
                  "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----", "-----BEGIN OPENSSH " + "PRIVATE KEY-----")
         for text in generated:
-            self.assertEqual(set(critic_rules.secret_shapes(text).values()), {True}, text[:8])
+            self.assertEqual(set(critic_rules.exposure_shapes(text).values()), {True}, text[:8])
         for text in typed:
-            self.assertEqual(set(critic_rules.secret_shapes(text).values()), {False}, text[:8])
+            self.assertEqual(set(critic_rules.exposure_shapes(text).values()), {False}, text[:8])
 
     def test_a_generated_credential_on_an_added_line_is_high_and_never_quoted(self):
         files = {"docs/setup.md": f"# Setup\n\n    export GH_TOKEN={TOKEN}\n",
@@ -788,9 +788,9 @@ class SecretAdded(unittest.TestCase):
         self.assertEqual((finding["file"], finding["line"], finding["severity"]), ("docs/b.md", 2, "high"))
 
     def test_more_than_the_limit_is_counted_in_the_summary(self):
-        lines = "".join(f"K{n} = '{TOKEN}'\n" for n in range(critic_rules.MAX_SECRET_FINDINGS + 3))
+        lines = "".join(f"K{n} = '{TOKEN}'\n" for n in range(critic_rules.MAX_EXPOSURE_FINDINGS + 3))
         document = critic_rules.review(_added_files({"src/keys.txt": lines}))
-        self.assertEqual(len(document["findings"]), critic_rules.MAX_SECRET_FINDINGS)
+        self.assertEqual(len(document["findings"]), critic_rules.MAX_EXPOSURE_FINDINGS)
         self.assertIn("3 more secret-added finding(s) not listed", document["summary"])
 
     def test_lines_that_look_like_fixtures_cannot_push_a_generated_key_past_the_limit(self):
@@ -798,12 +798,12 @@ class SecretAdded(unittest.TestCase):
         the low ones keep their file order after it. Both values are readable words, written from parts."""
         hand_typed = "sk-" + "fixture-only-value"              # lower case only: it looks typed by hand
         generated = "sk-ant-" + "NotARealKeyOnlyReadableWords"  # long and in both cases: it looks generated
-        lines = "".join(f"FIXTURE_{n} = '{hand_typed}'\n" for n in range(critic_rules.MAX_SECRET_FINDINGS))
+        lines = "".join(f"FIXTURE_{n} = '{hand_typed}'\n" for n in range(critic_rules.MAX_EXPOSURE_FINDINGS))
         document = critic_rules.review(_added_files({"src/keys.txt": lines + f"LAST = '{generated}'\n"}))
         found = [(f["severity"], f["line"]) for f in document["findings"]]
-        self.assertEqual(len(found), critic_rules.MAX_SECRET_FINDINGS)
-        self.assertEqual(found[0], ("high", critic_rules.MAX_SECRET_FINDINGS + 1), "the generated key survives the limit")
-        self.assertEqual(found[1:], [("low", n) for n in range(1, critic_rules.MAX_SECRET_FINDINGS)], "file order within a severity")
+        self.assertEqual(len(found), critic_rules.MAX_EXPOSURE_FINDINGS)
+        self.assertEqual(found[0], ("high", critic_rules.MAX_EXPOSURE_FINDINGS + 1), "the generated key survives the limit")
+        self.assertEqual(found[1:], [("low", n) for n in range(1, critic_rules.MAX_EXPOSURE_FINDINGS)], "file order within a severity")
         self.assertIn("1 more secret-added finding(s) not listed", document["summary"])
         self.assertNotIn(generated, json.dumps(document))
 
@@ -811,7 +811,7 @@ class SecretAdded(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         for name in ("examples/critic_rules.py", "tests/test_critic.py"):
             lines = (root / name).read_text(encoding="utf-8").splitlines()
-            self.assertEqual([n for n, line in enumerate(lines, 1) if critic_rules.secret_shapes(line)], [], name)
+            self.assertEqual([n for n, line in enumerate(lines, 1) if critic_rules.exposure_shapes(line)], [], name)
 
     def test_this_checkout_holds_shapes_and_none_that_looks_generated(self):
         """Every tracked text file read as if it were added whole: the fixtures that have the shape of a key are
@@ -824,7 +824,7 @@ class SecretAdded(unittest.TestCase):
                 added[name] = dict(enumerate((root / name).read_text(encoding="utf-8").splitlines(), 1))
             except (OSError, UnicodeDecodeError):
                 continue
-        found = critic_rules.secret_findings(added)
+        found = critic_rules.exposure_findings(added)
         self.assertTrue(found, "the checkout has fixtures in the shape of a key")
         self.assertEqual([(f["file"], f["line"]) for f in found if f["severity"] == "high"], [])
 
